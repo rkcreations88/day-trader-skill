@@ -82,8 +82,10 @@ def _fmt_inr(val, decimals=2, signed=False):
     return fmt.format(float(val))
 
 
-def parse_ist_datetime(date_text, time_text=None):
-    """Parse ISO, epoch, or separate Date + Time strings -> naive IST datetime (or None)."""
+def parse_ist_datetime(date_text, time_text=None, date_order="dmy"):
+    """Parse ISO, epoch, or separate Date + Time strings -> naive IST datetime (or None).
+    date_order='dmy' (default, Indian NSE DD/MM/YYYY) or 'mdy' (US MM/DD/YYYY) avoids
+    row-by-row ambiguity on slash-separated dates."""
     raw_d = str(date_text or "").strip()
     raw_t = str(time_text or "").strip() if time_text is not None else ""
     if not raw_d:
@@ -117,19 +119,44 @@ def parse_ist_datetime(date_text, time_text=None):
         except ValueError:
             pass
 
+    if str(date_order).lower() == "mdy":
+        slash_fmts = ("%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M", "%m-%d-%Y %H:%M:%S", "%m-%d-%Y %H:%M")
+    else:
+        slash_fmts = ("%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M")
+
     for fmt in (
         "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M",
         "%Y/%m/%d %H:%M:%S", "%Y/%m/%d %H:%M",
         "%Y%m%d %H:%M:%S", "%Y%m%d %H:%M",
-        "%d-%m-%Y %H:%M:%S", "%d-%m-%Y %H:%M",
-        "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M",
-        "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M",
-    ):
+    ) + slash_fmts:
         try:
             return datetime.datetime.strptime(combo, fmt)
         except ValueError:
             pass
     return None
+
+
+def _infer_file_date_order(path):
+    """Inspect slash/dash NN/NN/YYYY dates across a file to choose 'dmy' vs 'mdy' consistently."""
+    opener = gzip.open if path.endswith(".gz") else open
+    dmy_votes, mdy_votes = 0, 0
+    pat = re.compile(r"\b(\d{1,2})[/-](\d{1,2})[/-](\d{4})\b")
+    try:
+        with opener(path, "rt", encoding="utf-8-sig", errors="replace") as fh:
+            for idx, line in enumerate(fh):
+                if idx >= 5000:
+                    break
+                for m in pat.finditer(line):
+                    a, b = int(m.group(1)), int(m.group(2))
+                    if a > 12 and b <= 12:
+                        dmy_votes += 1
+                    elif b > 12 and a <= 12:
+                        mdy_votes += 1
+    except OSError:
+        return "dmy"
+    if mdy_votes > 0 and dmy_votes == 0:
+        return "mdy"
+    return "dmy"
 
 
 # ---------------------------------------------------------------- CSV normalization & 1m -> 5m resampling
@@ -180,8 +207,9 @@ def write_normalized_csv(path, bars_5m):
                         "%.4f" % o_v, "%.4f" % h_v, "%.4f" % l_v, "%.4f" % c_v, int(v_v)])
 
 
-def read_any_csv_bars(path, symbol_filter=None):
+def read_any_csv_bars(path, symbol_filter=None, date_order="auto"):
     """Read flexible CSV/TXT OHLCV file -> {ist_dt: (o, h, l, c, v)}."""
+    resolved_order = _infer_file_date_order(path) if str(date_order).lower() == "auto" else str(date_order).lower()
     opener = gzip.open if path.endswith(".gz") else open
     bars = {}
     with opener(path, "rt", encoding="utf-8-sig", errors="replace") as fh:
@@ -190,12 +218,13 @@ def read_any_csv_bars(path, symbol_filter=None):
         if not sample.strip():
             return bars
         first_line = sample.splitlines()[0]
-        has_header = any(tok in first_line.lower() for tok in ("open", "close", "date", "time"))
+        first_tokens = {tok.strip().lower() for tok in next(csv.reader([first_line]), [])}
+        has_header = ("open" in first_tokens and "close" in first_tokens)
         if has_header:
             reader = csv.DictReader(fh)
             cols = {c.strip().lower(): c for c in (reader.fieldnames or []) if c}
             sym_col = cols.get("symbol") or cols.get("ticker") or cols.get("tradingsymbol")
-            dt_col = cols.get("timestamp") or cols.get("datetime") or cols.get("date")
+            dt_col = cols.get("timestamp") or cols.get("datetime") or cols.get("date") or cols.get("time")
             tm_col = cols.get("time") if (dt_col and dt_col.lower() != "time") else None
             o_c, h_c, l_c, c_c = cols.get("open"), cols.get("high"), cols.get("low"), cols.get("close")
             v_c = cols.get("volume") or cols.get("vol")
@@ -206,7 +235,7 @@ def read_any_csv_bars(path, symbol_filter=None):
                 if want_sym and sym_col:
                     if str(row.get(sym_col) or "").strip().upper() != want_sym:
                         continue
-                ist = parse_ist_datetime(row.get(dt_col), row.get(tm_col) if tm_col else None)
+                ist = parse_ist_datetime(row.get(dt_col), row.get(tm_col) if tm_col else None, date_order=resolved_order)
                 if ist is None:
                     continue
                 try:
@@ -224,7 +253,7 @@ def read_any_csv_bars(path, symbol_filter=None):
                     continue
                 if want_sym and row[0].strip().upper() != want_sym:
                     continue
-                ist = parse_ist_datetime(row[1], row[2])
+                ist = parse_ist_datetime(row[1], row[2], date_order=resolved_order)
                 if ist is None:
                     continue
                 try:
@@ -236,7 +265,7 @@ def read_any_csv_bars(path, symbol_filter=None):
     return bars
 
 
-def import_csv_source(in_path, out_path, symbol_filter=None, shift_minutes=0):
+def import_csv_source(in_path, out_path, symbol_filter=None, shift_minutes=0, date_order="auto"):
     """Import one CSV/TXT or recursively walk a folder, normalize + resample to 5m, write CSV(.gz)."""
     files = []
     if os.path.isfile(in_path):
@@ -253,7 +282,7 @@ def import_csv_source(in_path, out_path, symbol_filter=None, shift_minutes=0):
 
     merged = {}
     for fp in files:
-        merged.update(read_any_csv_bars(fp, symbol_filter=symbol_filter))
+        merged.update(read_any_csv_bars(fp, symbol_filter=symbol_filter, date_order=date_order))
     if not merged:
         raise ValError("no valid NSE OHLCV rows parsed from %s" % in_path)
 
@@ -287,8 +316,25 @@ def _http_get(url, headers=None, timeout=30):
     if headers:
         hdrs.update(headers)
     req = urllib.request.Request(url, headers=hdrs)
-    with _urlopen(req, timeout=timeout) as r:
-        return r.read().decode("utf-8", "replace")
+    try:
+        with _urlopen(req, timeout=timeout) as r:
+            return r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        code = exc.code
+        try:
+            exc.close()
+        except Exception:
+            pass
+        raise ValError("HTTP %d requesting %s" % (code, url))
+    except (urllib.error.URLError, OSError) as exc:
+        raise ValError("network error requesting %s: %s" % (url, getattr(exc, "reason", exc)))
+
+
+def _parse_iso_date(text, flag_name):
+    try:
+        return datetime.date.fromisoformat(str(text or "").strip())
+    except ValueError:
+        raise ValError("%s wants YYYY-MM-DD, got %r" % (flag_name, text))
 
 
 def _date_chunks(start_date, end_date, chunk_days):
@@ -322,8 +368,8 @@ def download_kite_5m(symbol, start_str, end_str, out_path, exchange="NSE", token
         "Authorization": "token %s:%s" % (api_key, access_token),
         "Accept": "application/json",
     }
-    start_d = datetime.date.fromisoformat(start_str)
-    end_d = datetime.date.fromisoformat(end_str)
+    start_d = _parse_iso_date(start_str, "--from")
+    end_d = _parse_iso_date(end_str, "--to")
     if end_d < start_d:
         raise ValError("--to must be on or after --from")
 
@@ -336,7 +382,11 @@ def download_kite_5m(symbol, start_str, end_str, out_path, exchange="NSE", token
         qs = urllib.parse.urlencode({"from": c_from.isoformat() + " 09:15:00",
                                      "to": c_to.isoformat() + " 15:30:00"})
         url = "https://api.kite.trade/instruments/historical/%s/5minute?%s" % (tok, qs)
-        doc = json.loads(_http_get(url, headers=headers))
+        try:
+            doc = json.loads(_http_get(url, headers=headers))
+        except ValueError as exc:
+            raise ValError("Kite returned invalid JSON for %s (%s..%s): %s" % (
+                symbol, c_from.isoformat(), c_to.isoformat(), exc))
         candles = ((doc.get("data") or {}).get("candles") or []) if isinstance(doc, dict) else []
         for c in candles:
             if len(c) < 6:
@@ -361,8 +411,8 @@ def download_upstox_5m(instrument_key, start_str, end_str, out_path, pause=0.35)
     if not tok:
         raise ValError("set UPSTOX_ACCESS_TOKEN in your environment (Upstox v3 historical API is free with an account)")
     headers = {"Authorization": "Bearer " + tok, "Accept": "application/json"}
-    start_d = datetime.date.fromisoformat(start_str)
-    end_d = datetime.date.fromisoformat(end_str)
+    start_d = _parse_iso_date(start_str, "--from")
+    end_d = _parse_iso_date(end_str, "--to")
     if end_d < start_d:
         raise ValError("--to must be on or after --from")
 
@@ -374,7 +424,11 @@ def download_upstox_5m(instrument_key, start_str, end_str, out_path, pause=0.35)
             _sleep(pause)
         url = "https://api.upstox.com/v3/historical-candle/%s/minutes/5/%s/%s" % (
             enc_key, c_to.isoformat(), c_from.isoformat())
-        doc = json.loads(_http_get(url, headers=headers))
+        try:
+            doc = json.loads(_http_get(url, headers=headers))
+        except ValueError as exc:
+            raise ValError("Upstox returned invalid JSON for %s (%s..%s): %s" % (
+                instrument_key, c_from.isoformat(), c_to.isoformat(), exc))
         candles = ((doc.get("data") or {}).get("candles") or []) if isinstance(doc, dict) else []
         for c in candles:
             if len(c) < 6:
@@ -672,9 +726,12 @@ def run_walkforward_combined(sessions_a, sym_a, universe_b, capital=1000000.0, l
     b_kw = dict(b_kwargs or {})
 
     dates_a = {s["date"] for s in sessions_a}
-    dates_b = set()
+    date_counts_b = {}
     for smap in universe_b.values():
-        dates_b.update(smap.keys())
+        for d in smap:
+            date_counts_b[d] = date_counts_b.get(d, 0) + 1
+    min_syms_b = max(1, len(universe_b) // 4)
+    dates_b = {d for d, cnt in date_counts_b.items() if cnt >= min_syms_b}
     common = sorted(dates_a & dates_b)
     if len(common) <= lookback + 8:
         raise ValError("need > %d overlapping sessions between Sleeve A and Sleeve B (got %d)" % (
@@ -784,7 +841,10 @@ def format_walkforward_md(doc):
 # ---------------------------------------------------------------- CLI
 
 def cmd_import_csv(a):
-    res = import_csv_source(a.in_path, a.out, symbol_filter=a.symbol_filter, shift_minutes=a.shift_minutes)
+    res = import_csv_source(
+        a.in_path, a.out, symbol_filter=a.symbol_filter,
+        shift_minutes=a.shift_minutes, date_order=a.date_order,
+    )
     if a.json:
         print(json.dumps(res, indent=2))
     else:
@@ -909,6 +969,8 @@ def build_parser():
     p.add_argument("--symbol-filter", help="keep only rows matching this Symbol column value")
     p.add_argument("--shift-minutes", type=int, default=0,
                    help="shift raw timestamps by N minutes (use -1 for bar-END 09:16..15:30 files)")
+    p.add_argument("--date-order", choices=["auto", "dmy", "mdy"], default="auto",
+                   help="slash/dash date order for non-ISO CSVs (default auto: infer once per file, fallback dmy)")
     p.add_argument("--json", action="store_true")
 
     p = sub.add_parser("download-kite", help="download multi-year 5m bars via Zerodha Kite Historical API v3")
@@ -973,6 +1035,8 @@ def main(argv=None):
     if not a.cmd:
         ap.print_help()
         return 2
+    im = _load_sibling("index_momentum")
+    sip = _load_sibling("stocks_in_play")
     try:
         return {
             "import-csv": cmd_import_csv,
@@ -981,7 +1045,7 @@ def main(argv=None):
             "merge-yahoo": cmd_merge_yahoo,
             "walkforward": cmd_walkforward,
         }[a.cmd](a)
-    except ValError as exc:
+    except (ValError, im.IMError, sip.SIPError) as exc:
         print("error: %s" % exc, file=sys.stderr)
         return 2
 

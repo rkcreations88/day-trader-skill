@@ -565,7 +565,7 @@ class HistoricalReplaySimulator(unittest.TestCase):
             q = zom_doc["chart"]["result"][0]["indicators"]["quote"][0]
             q["volume"] = [500000 for _ in q["volume"]]  # 10x RELIANCE volume
             # On Day 4 (last 75 bars), slot 5 reaches 1297 (+1.2R above 1285 with 1275 stop),
-            # slot 6 opens at 1292 and reverses through breakeven 1285 down to 1272
+            # slot 6 opens at 1292 and closes at 1282 (below breakeven 1285, above initial stop 1275)
             base_idx = len(q["close"]) - 75
             q["open"][base_idx + 5] = 1286.0
             q["high"][base_idx + 5] = 1297.0
@@ -573,8 +573,8 @@ class HistoricalReplaySimulator(unittest.TestCase):
             q["close"][base_idx + 5] = 1295.0
             q["open"][base_idx + 6] = 1292.0
             q["high"][base_idx + 6] = 1293.0
-            q["low"][base_idx + 6] = 1271.0
-            q["close"][base_idx + 6] = 1272.0
+            q["low"][base_idx + 6] = 1281.0
+            q["close"][base_idx + 6] = 1282.0
             replay._write_json(os.path.join(raw_dir, "5m", "ZOMATO.json.gz"), zom_doc, compress=True)
 
             # Intraday 5m ^NSEI pulse: Tue green (+0.4%), Fri red (-0.5%)
@@ -634,6 +634,12 @@ class HistoricalReplaySimulator(unittest.TestCase):
             self.assertEqual(s3["metrics"]["exits_by_reason"]["breakeven"], 1)
             self.assertEqual(s3["metrics"]["trades"][0]["exit_reason"], "breakeven")
             self.assertGreaterEqual(s3["metrics"]["trades"][0]["gross_pnl_inr"], -1e-6)
+            # Breakeven stop synced to alerts.json so alerts.py rings on close <= 1285 without false HIGH issue
+            self.assertEqual(s3["issue_counts"].get("HIGH", 0), 0)
+            adoc = replay._read_json_safe(os.path.join(r3, "trader", "alerts.json"), {})
+            stop_rules = [r for r in (adoc.get("rules") or []) if r.get("id") == "zomato-plan-stop"]
+            self.assertEqual(len(stop_rules), 1)
+            self.assertAlmostEqual(stop_rules[0]["price"], s3["metrics"]["trades"][0]["entry_price"], places=2)
 
 
 im = load("trader-timemachine", "index_momentum")
@@ -706,6 +712,23 @@ class IndexMomentumSleeveA(unittest.TestCase):
             self.assertEqual(rc, 0, err.getvalue())
             self.assertIn("Sleeve A Robustness Sweep", out.getvalue())
             self.assertIn("FUT 3x", out.getvalue())
+
+    def test_causal_vwap_twap_fallback_when_early_bars_have_zero_volume(self):
+        sessions = self._make_sessions(16)
+        # Zero out early volume on the UP trend day, keeping volume only on late slots (50+)
+        up_sess = sessions[16]
+        for k, b in enumerate(up_sess["bars"]):
+            if k < 50:
+                b["v"] = 0
+        res = im.run_backtest(
+            sessions, symbol="NIFTYBEES", capital=1000000.0, lookback=14, vm=1.0,
+            checkpoint_min=15, use_vwap=True, long_only=True, target_vol=0.02,
+            max_leverage=2.0, instrument="mis", slippage_bps=2.0, flat_by="15:15",
+        )
+        # Must still trigger LONG early via causal TWAP fallback (before slot 50 volume arrives)
+        up_trades = [t for t in res["trades"] if t["date"] == up_sess["date"]]
+        self.assertGreaterEqual(len(up_trades), 1)
+        self.assertLess(up_trades[0]["entered_at"], "13:00")
 
 
 sip = load("trader-timemachine", "stocks_in_play")
@@ -790,6 +813,47 @@ class StocksInPlaySleeveB(unittest.TestCase):
         comb = sip.combine_sleeves(fake_a, res, weight_a=0.5, weight_b=0.5, capital=1000000.0)
         self.assertEqual(comb["sessions_overlapping"], 3)
         self.assertGreater(comb["net_pnl_inr"], 0.0)
+
+    def test_combine_sleeves_avoids_double_compounding_and_actual_entry_sizing(self):
+        # 1. Sleeve A doubles on day 1 (10L -> 20L, +100%) then earns +1% on day 2 (+20k on 20L).
+        #    100% Sleeve A must compound to 20.2L (+1% on day 2), NOT 20.4L (+2% double-counted).
+        doc_a = {
+            "initial_capital_inr": 1000000.0,
+            "days": [
+                {"date": "2026-10-01", "net_pnl_inr": 1000000.0, "equity_inr": 2000000.0, "return_pct": 100.0},
+                {"date": "2026-10-02", "net_pnl_inr": 20000.0, "equity_inr": 2020000.0, "return_pct": 1.0},
+            ],
+        }
+        doc_b = {
+            "initial_capital_inr": 1000000.0,
+            "days": [
+                {"date": "2026-10-01", "net_pnl_inr": 0.0, "equity_inr": 1000000.0, "return_pct": 0.0},
+                {"date": "2026-10-02", "net_pnl_inr": 0.0, "equity_inr": 1000000.0, "return_pct": 0.0},
+            ],
+        }
+        comb = sip.combine_sleeves(doc_a, doc_b, weight_a=1.0, weight_b=0.0, capital=1000000.0)
+        self.assertAlmostEqual(comb["final_equity_inr"], 2020000.0, places=1)
+
+        # 2. Actual fill-price / risk sizing under entry_mode="close" + stop_mode="or5":
+        #    confirmation bar closes far above or_high -> qty must still respect risk_pct and max_leverage
+        univ = self._make_universe(15)
+        bull_dates = sorted(univ["BULL"].keys())
+        cat_sess = univ["BULL"][bull_dates[15]]
+        # bar0: open=500, high=505, low=499, close=504 (or5 range = 6)
+        # bar1 closes at 529 -> true or5 risk = 529 - 499 = 30 (5x wider than or5 range!)
+        cat_sess["bars"][1]["c"] = 529.0
+        cat_sess["bars"][1]["h"] = 530.0
+        res = sip.run_backtest(
+            {"BULL": univ["BULL"]}, capital=1000000.0, lookback=14, min_price=100.0,
+            min_adv=100000, min_atr_pct=1.0, min_rvol=2.0, max_positions=2, risk_pct=0.005,
+            max_leverage=1.0, stop_mode="or5", entry_mode="close", slippage_bps=0.0,
+        )
+        self.assertEqual(len(res["trades"]), 1)
+        tr = res["trades"][0]
+        actual_risk = tr["qty"] * abs(tr["entry_px"] - tr["stop_px"])
+        actual_notional = tr["qty"] * tr["entry_px"]
+        self.assertLessEqual(actual_risk, 5000.0 + 1e-6)
+        self.assertLessEqual(actual_notional, 500000.0 + 1e-6)
 
 
 val = load("trader-timemachine", "validate")
@@ -920,6 +984,63 @@ class Phase3WalkForwardAndData(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(out_wf, "walkforward.json")))
             self.assertTrue(os.path.isfile(os.path.join(out_wf, "walkforward.md")))
 
+    def test_csv_date_order_headerless_symbol_time_col_and_cli_errors(self):
+        with tempfile.TemporaryDirectory() as d:
+            # 1. US MM/DD/YYYY file: 01/12/2026 + 01/15/2026 must both parse in January (never Dec 1)
+            us_csv = os.path.join(d, "us_mdy.csv")
+            with open(us_csv, "w", encoding="utf-8") as fh:
+                fh.write("Date,Time,Open,High,Low,Close,Volume\n")
+                fh.write("01/12/2026,09:15:00,100,101,99,100,1000\n")
+                fh.write("01/15/2026,09:15:00,102,103,101,102,1000\n")
+            bars_us = val.read_any_csv_bars(us_csv)
+            dates_us = sorted({dt.date().isoformat() for dt in bars_us})
+            self.assertEqual(dates_us, ["2026-01-12", "2026-01-15"])
+
+            # 2. Headerless Amibroker file whose ticker contains "time" (NSE stock TIMETECHNO)
+            ami_txt = os.path.join(d, "TIMETECHNO.txt")
+            with open(ami_txt, "w", encoding="utf-8") as fh:
+                fh.write("TIMETECHNO,20261211,09:15,400,405,399,404,2500\n")
+            bars_ami = val.read_any_csv_bars(ami_txt, symbol_filter="TIMETECHNO")
+            self.assertEqual(len(bars_ami), 1)
+
+            # 3. Single-column TradingView-style epoch "time" CSV
+            tv_csv = os.path.join(d, "tv.csv")
+            # 2026-12-11 09:15:00 IST = 2026-12-11 03:45:00 UTC
+            ts_0915 = int((datetime.datetime(2026, 12, 11, 3, 45) - datetime.datetime(1970, 1, 1)).total_seconds())
+            with open(tv_csv, "w", encoding="utf-8") as fh:
+                fh.write("time,open,high,low,close,volume\n")
+                fh.write("%d,24000,24050,23990,24040,1200\n" % ts_0915)
+            bars_tv = val.read_any_csv_bars(tv_csv)
+            self.assertEqual(len(bars_tv), 1)
+            self.assertEqual(list(bars_tv.keys())[0], datetime.datetime(2026, 12, 11, 9, 15))
+
+            # 4. CLI main() returns exit code 2 cleanly on bad dates and sibling IMError
+            out, err = io.StringIO(), io.StringIO()
+            saved_tok = os.environ.get("UPSTOX_ACCESS_TOKEN")
+            os.environ["UPSTOX_ACCESS_TOKEN"] = "dummy"
+            try:
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc_bad_dt = val.main([
+                        "download-upstox", "--instrument-key", "NSE_EQ|TEST",
+                        "--from", "not-a-date", "--to", "2026-01-01", "--out", os.path.join(d, "x.csv.gz"),
+                    ])
+                self.assertEqual(rc_bad_dt, 2)
+                self.assertIn("YYYY-MM-DD", err.getvalue())
+            finally:
+                if saved_tok is None:
+                    os.environ.pop("UPSTOX_ACCESS_TOKEN", None)
+                else:
+                    os.environ["UPSTOX_ACCESS_TOKEN"] = saved_tok
+
+            empty_csv = os.path.join(d, "empty.csv")
+            with open(empty_csv, "w", encoding="utf-8") as fh:
+                fh.write("timestamp,open,high,low,close,volume\n")
+            out2, err2 = io.StringIO(), io.StringIO()
+            with redirect_stdout(out2), redirect_stderr(err2):
+                rc_im = val.main(["walkforward", "--sleeve", "a", "--csv", empty_csv])
+            self.assertEqual(rc_im, 2)
+            self.assertIn("error:", err2.getvalue())
+
 
 mc = load("trader-timemachine", "momentum_core")
 
@@ -990,6 +1111,19 @@ class MomentumCoreCnc(unittest.TestCase):
         self.assertGreater(res_guard["bear_regime_days"], 10)
         self.assertLess(res_guard["max_drawdown_pct"], res_unhedged["max_drawdown_pct"])
         self.assertGreater(res_guard["final_equity_inr"], res_unhedged["final_equity_inr"])
+
+        # 4. Negative-index / invalid lookback guard prevents future look-ahead
+        dates, _bc, mat = mc._prepare_arrays(stocks, bench)
+        self.assertEqual(
+            mc.score_universe_at(80, mat, lookback_long=40, lookback_short=120, skip_days=5, stock_sma=20, min_adv_cr=1.0),
+            [],
+        )
+        self.assertEqual(
+            mc.score_universe_at(200, mat, lookback_long=60, lookback_short=30, skip_days=-5, stock_sma=20, min_adv_cr=1.0),
+            [],
+        )
+        with self.assertRaises(mc.MomError):
+            mc.run_backtest(stocks, bench, lookback_long=60, lookback_short=30, skip_days=-1)
 
 
 if __name__ == "__main__":

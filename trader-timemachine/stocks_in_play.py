@@ -359,8 +359,8 @@ def _prior_stats(sym_sessions, all_dates_idx, cur_date, lookback):
     return atr14, adv14, or0_vol14, or1_vol14
 
 
-def _simulate_stock_trade(sym, sess, side, atr14, qty, stop_mode, stop_atr_frac,
-                          entry_mode, entry_cutoff_slot, flat_slot, slip_frac,
+def _simulate_stock_trade(sym, sess, side, atr14, risk_budget, notional_cap, stop_mode,
+                          stop_atr_frac, entry_mode, entry_cutoff_slot, flat_slot, slip_frac,
                           or_bars=1, target_r=None):
     """Simulate one Stock-in-Play ORB trade on sess with zero look-ahead.
     or_bars=1 -> 5m ORB (09:15-09:20, entries from slot 1);
@@ -406,7 +406,13 @@ def _simulate_stock_trade(sym, sess, side, atr14, qty, stop_mode, stop_atr_frac,
         stop_px = (raw_entry - dist) if side == "LONG" else (raw_entry + dist)
 
     risk_per_sh = abs(raw_entry - stop_px)
-    if risk_per_sh <= 1e-6:
+    if risk_per_sh <= 1e-6 or fill_entry <= 0:
+        return None
+
+    qty_risk = int(float(risk_budget) // risk_per_sh)
+    qty_cap = int(float(notional_cap) // fill_entry)
+    qty = min(qty_risk, qty_cap)
+    if qty <= 0:
         return None
 
     tgt_px = None
@@ -570,27 +576,10 @@ def run_backtest(universe, capital=1000000.0, lookback=14, min_price=100.0, min_
         day_trades = []
 
         for rvol, sym, sess, side, atr14, or_bars in selected:
-            or_slice = sess["bars"][:or_bars]
-            or_hi = max(b["h"] for b in or_slice)
-            or_lo = min(b["l"] for b in or_slice)
-            est_entry = or_hi if side == "LONG" else or_lo
-            if est_entry <= 0:
-                continue
-            if stop_mode == "or5":
-                est_risk = abs(or_hi - or_lo)
-            else:
-                est_risk = float(stop_atr_frac) * atr14
-            if est_risk <= 1e-6:
-                continue
-            qty_risk = int(risk_budget_per_trade // est_risk)
-            qty_cap = int(per_pos_notional_cap // est_entry)
-            qty = min(qty_risk, qty_cap)
-            if qty <= 0:
-                continue
             tr = _simulate_stock_trade(
-                sym, sess, side, atr14, qty, stop_mode, stop_atr_frac,
-                entry_mode, entry_cutoff_slot, flat_slot, slip_frac,
-                or_bars=or_bars, target_r=target_r,
+                sym, sess, side, atr14, risk_budget_per_trade, per_pos_notional_cap,
+                stop_mode, stop_atr_frac, entry_mode, entry_cutoff_slot, flat_slot,
+                slip_frac, or_bars=or_bars, target_r=target_r,
             )
             if tr is not None:
                 tr["rvol"] = round(rvol, 2)
@@ -697,12 +686,24 @@ def _summarize(n_syms, init_cap, final_eq, max_dd_pct, trades, day_rows, total_c
     }
 
 
+def _day_return_frac(row, fallback_capital):
+    """Extract true daily fractional return against day-start equity (avoiding double compounding)."""
+    pnl = float(row["net_pnl_inr"])
+    if row.get("equity_inr") is not None:
+        start_eq = float(row["equity_inr"]) - pnl
+        if start_eq > 0:
+            return pnl / start_eq
+    if row.get("return_pct") is not None:
+        return float(row["return_pct"]) / 100.0
+    return pnl / max(1.0, float(fallback_capital))
+
+
 def combine_sleeves(doc_a, doc_b, weight_a=0.5, weight_b=0.5, capital=1000000.0):
     """Combine daily P&L series of Sleeve A and Sleeve B on overlapping NSE dates."""
-    map_a = {d["date"]: float(d["net_pnl_inr"]) / max(1.0, float(doc_a["initial_capital_inr"]))
-             for d in (doc_a.get("days") or [])}
-    map_b = {d["date"]: float(d["net_pnl_inr"]) / max(1.0, float(doc_b["initial_capital_inr"]))
-             for d in (doc_b.get("days") or [])}
+    cap_a = float(doc_a.get("initial_capital_inr", 1.0))
+    cap_b = float(doc_b.get("initial_capital_inr", 1.0))
+    map_a = {d["date"]: _day_return_frac(d, cap_a) for d in (doc_a.get("days") or [])}
+    map_b = {d["date"]: _day_return_frac(d, cap_b) for d in (doc_b.get("days") or [])}
     dates = sorted(set(map_a) & set(map_b))
     if not dates:
         raise SIPError("no overlapping dates between Sleeve A and Sleeve B")

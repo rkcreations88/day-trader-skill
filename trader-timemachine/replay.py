@@ -1354,6 +1354,16 @@ def run_replay(bundle_dir, run_dir, config_path=None, days=None, dates=None, int
                     if bar["h"] >= active_trade["entry_price"] + float(breakeven_at) * init_risk:
                         active_trade["stop"] = active_trade["entry_price"]
                         active_trade["at_breakeven"] = True
+                        adoc = _read_json_safe(paths["alerts"], None)
+                        if isinstance(adoc, dict) and isinstance(adoc.get("rules"), list):
+                            changed = False
+                            for r in adoc["rules"]:
+                                if r.get("id") == stop_id:
+                                    r["price"] = float(active_trade["entry_price"])
+                                    r["note"] = "plan stop: breakeven ratchet"
+                                    changed = True
+                            if changed:
+                                _write_json(paths["alerts"], adoc)
                         auditor.log_event(tick_str, "stop_ratchet", skill="replay", symbol=sym,
                                           summary="Raised stop to breakeven %.2f after reaching +%.2fR" % (
                                               active_trade["entry_price"], float(breakeven_at)))

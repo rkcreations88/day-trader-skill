@@ -272,7 +272,9 @@ def score_universe_at(idx, mat, lookback_long=126, lookback_short=63, skip_days=
                       min_adv_cr=5.0, max_ann_vol=0.75):
     """Strictly causal ranking using ONLY data at index <= idx.
     Returns list of dicts sorted best-first: [{symbol, score, ret_l, ann_vol, price}]."""
-    need = max(lookback_long + skip_days, stock_sma, 60) + 2
+    if int(lookback_long) <= 0 or int(lookback_short) <= 0 or int(skip_days) < 0:
+        return []
+    need = max(int(lookback_long) + int(skip_days), int(lookback_short) + int(skip_days), int(stock_sma), 60) + 2
     if idx < need:
         return []
     out = []
@@ -304,7 +306,7 @@ def score_universe_at(idx, mat, lookback_long=126, lookback_short=63, skip_days=
         i_end = idx - int(skip_days)
         i_long = i_end - int(lookback_long)
         i_short = i_end - int(lookback_short)
-        if i_long < 0 or cs[i_end] is None or cs[i_long] is None or cs[i_short] is None:
+        if i_end < 0 or i_long < 0 or i_short < 0 or cs[i_end] is None or cs[i_long] is None or cs[i_short] is None:
             continue
         if cs[i_long] <= 0 or cs[i_short] <= 0:
             continue
@@ -354,8 +356,11 @@ def run_backtest(stocks, bench, capital=1000000.0, top_n=15, keep_rank=25,
                  slippage_bps=10.0, start_date=None, end_date=None):
     """Run strictly causal multi-year CNC cross-sectional momentum portfolio backtest.
     Signals computed at close[t]; rebalance orders execute at open[t+1] (zero look-ahead)."""
+    if int(lookback_long) <= 0 or int(lookback_short) <= 0 or int(skip_days) < 0:
+        raise MomError("lookback_long/lookback_short must be > 0 and skip_days >= 0")
     dates, bench_c, mat = _prepare_arrays(stocks, bench)
-    warmup = max(lookback_long + skip_days, stock_sma, regime_sma, 60) + 5
+    warmup = max(int(lookback_long) + int(skip_days), int(lookback_short) + int(skip_days),
+                 int(stock_sma), int(regime_sma), 60) + 5
     if len(dates) <= warmup + 20:
         raise MomError("need > %d daily trading dates (got %d)" % (warmup + 20, len(dates)))
 

@@ -421,11 +421,6 @@ def run_backtest(sessions, symbol="INDEX", capital=1000000.0, lookback=14, vm=1.
         lo_anchor = min(day_open, prev_close)
 
         bars = sess["bars"]
-        tot_day_vol = sum(b["v"] for b in bars[:flat_slot + 1])
-        use_vol_vwap = tot_day_vol > 0
-        if use_vol_vwap:
-            has_real_volume_days += 1
-
         cum_pv = 0.0
         cum_v = 0.0
         cum_tp = 0.0
@@ -436,13 +431,10 @@ def run_backtest(sessions, symbol="INDEX", capital=1000000.0, lookback=14, vm=1.
         for k in range(flat_slot + 1):
             b = bars[k]
             tp = (b["h"] + b["l"] + b["c"]) / 3.0
-            if use_vol_vwap:
-                cum_pv += tp * b["v"]
-                cum_v += b["v"]
-                vwap = (cum_pv / cum_v) if cum_v > 0 else b["c"]
-            else:
-                cum_tp += tp
-                vwap = cum_tp / float(k + 1)
+            cum_pv += tp * b["v"]
+            cum_v += b["v"]
+            cum_tp += tp
+            vwap = (cum_pv / cum_v) if cum_v > 0 else (cum_tp / float(k + 1))
 
             upper = hi_anchor * (1.0 + float(vm) * sigma[k])
             lower = lo_anchor * (1.0 - float(vm) * sigma[k])
@@ -500,6 +492,9 @@ def run_backtest(sessions, symbol="INDEX", capital=1000000.0, lookback=14, vm=1.
                             "entered_slot": k,
                         }
                         day_trades += 1
+
+        if cum_v > 0:
+            has_real_volume_days += 1
 
         day_pnl = round(equity - day_start_eq, 2)
         day_ret = (equity / day_start_eq - 1.0) if day_start_eq > 0 else 0.0
