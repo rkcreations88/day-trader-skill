@@ -1,0 +1,44 @@
+{
+  "chart": {
+    "result": [
+      {
+        "meta": {
+          "currency": "INR",
+          "symbol": "SBIN.NS",
+          "exchangeName": "NSI",
+          "regularMarketPrice": 845.5,
+          "regularMarketDayHigh": 861.0,
+          "regularMarketDayLow": 842.0,
+          "previousClose": 860.0,
+          "chartPreviousClose": 860.0,
+          "regularMarketTime": 1796963400
+        },
+        "timestamp": [
+          1796963400
+        ],
+        "indicators": {
+          "quote": [
+            {
+              "open": [
+                859.0
+              ],
+              "high": [
+                861.0
+              ],
+              "low": [
+                842.0
+              ],
+              "close": [
+                845.5
+              ],
+              "volume": [
+                3200000
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "error": null
+  }
+}

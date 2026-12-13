@@ -1,0 +1,44 @@
+{
+  "chart": {
+    "result": [
+      {
+        "meta": {
+          "currency": "INR",
+          "symbol": "ICICIBANK.NS",
+          "exchangeName": "NSI",
+          "regularMarketPrice": 1320.0,
+          "regularMarketDayHigh": 1328.0,
+          "regularMarketDayLow": 1302.0,
+          "previousClose": 1305.0,
+          "chartPreviousClose": 1305.0,
+          "regularMarketTime": 1796963400
+        },
+        "timestamp": [
+          1796963400
+        ],
+        "indicators": {
+          "quote": [
+            {
+              "open": [
+                1308.0
+              ],
+              "high": [
+                1328.0
+              ],
+              "low": [
+                1302.0
+              ],
+              "close": [
+                1320.0
+              ],
+              "volume": [
+                3200000
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "error": null
+  }
+}

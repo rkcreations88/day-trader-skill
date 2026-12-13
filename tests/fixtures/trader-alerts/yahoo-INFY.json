@@ -1,0 +1,44 @@
+{
+  "chart": {
+    "result": [
+      {
+        "meta": {
+          "currency": "INR",
+          "symbol": "INFY.NS",
+          "exchangeName": "NSI",
+          "regularMarketPrice": 1950.0,
+          "regularMarketDayHigh": 1962.0,
+          "regularMarketDayLow": 1890.0,
+          "previousClose": 1885.0,
+          "chartPreviousClose": 1885.0,
+          "regularMarketTime": 1796963400
+        },
+        "timestamp": [
+          1796963400
+        ],
+        "indicators": {
+          "quote": [
+            {
+              "open": [
+                1892.0
+              ],
+              "high": [
+                1962.0
+              ],
+              "low": [
+                1890.0
+              ],
+              "close": [
+                1950.0
+              ],
+              "volume": [
+                3200000
+              ]
+            }
+          ]
+        }
+      }
+    ],
+    "error": null
+  }
+}

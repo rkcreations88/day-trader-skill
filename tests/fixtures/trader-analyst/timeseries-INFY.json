@@ -1,0 +1,242 @@
+{
+  "timeseries": {
+    "result": [
+      {
+        "meta": {
+          "symbol": [
+            "INFY.NS"
+          ],
+          "type": [
+            "quarterlyOperatingRevenue"
+          ]
+        },
+        "quarterlyOperatingRevenue": [
+          {
+            "asOfDate": "2025-09-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 409860000000.0
+            }
+          },
+          {
+            "asOfDate": "2025-12-31",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 417640000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-03-31",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 422100000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-06-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 431800000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-09-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 438200000000.0
+            }
+          }
+        ]
+      },
+      {
+        "meta": {
+          "symbol": [
+            "INFY.NS"
+          ],
+          "type": [
+            "quarterlyCostOfRevenue"
+          ]
+        },
+        "quarterlyCostOfRevenue": [
+          {
+            "asOfDate": "2025-09-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 284000000000.0
+            }
+          },
+          {
+            "asOfDate": "2025-12-31",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 288000000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-03-31",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 291000000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-06-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 297000000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-09-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 301500000000.0
+            }
+          }
+        ]
+      },
+      {
+        "meta": {
+          "symbol": [
+            "INFY.NS"
+          ],
+          "type": [
+            "quarterlyOperatingIncome"
+          ]
+        },
+        "quarterlyOperatingIncome": [
+          {
+            "asOfDate": "2025-09-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 86400000000.0
+            }
+          },
+          {
+            "asOfDate": "2025-12-31",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 88500000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-03-31",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 89100000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-06-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 91000000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-09-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 92500000000.0
+            }
+          }
+        ]
+      },
+      {
+        "meta": {
+          "symbol": [
+            "INFY.NS"
+          ],
+          "type": [
+            "quarterlyNetIncome"
+          ]
+        },
+        "quarterlyNetIncome": [
+          {
+            "asOfDate": "2025-09-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 65060000000.0
+            }
+          },
+          {
+            "asOfDate": "2025-12-31",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 68060000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-03-31",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 69200000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-06-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 71000000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-09-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 72800000000.0
+            }
+          }
+        ]
+      },
+      {
+        "meta": {
+          "symbol": [
+            "INFY.NS"
+          ],
+          "type": [
+            "quarterlyDilutedAverageShares"
+          ]
+        },
+        "quarterlyDilutedAverageShares": [
+          {
+            "asOfDate": "2025-09-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 4150000000.0
+            }
+          },
+          {
+            "asOfDate": "2025-12-31",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 4150000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-03-31",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 4150000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-06-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 4150000000.0
+            }
+          },
+          {
+            "asOfDate": "2026-09-30",
+            "currencyCode": "INR",
+            "reportedValue": {
+              "raw": 4150000000.0
+            }
+          }
+        ]
+      }
+    ],
+    "error": null
+  }
+}

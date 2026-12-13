@@ -1,0 +1,18 @@
+{
+  "chart": {
+    "result": [
+      {
+        "meta": {
+          "currency": "INR",
+          "symbol": "RELIANCE.NS",
+          "regularMarketPrice": 1304.0,
+          "chartPreviousClose": 1260.0,
+          "regularMarketTime": 1796963400
+        },
+        "timestamp": [1796963400],
+        "indicators": {"quote": [{"close": [1304.0]}]}
+      }
+    ],
+    "error": null
+  }
+}

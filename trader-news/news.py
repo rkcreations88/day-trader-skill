@@ -1,41 +1,36 @@
 #!/usr/bin/env python3
-"""News monitor for trader-news. Standard library only.
+"""News & NSE Corporate Announcements monitor for trader-news (India). Standard
+library only.
 
-Watches headlines and SEC filings for the stocks you watch or hold and
-prints only what is new since the last check, newest first, with how far each
-stock has moved today and a flag on anything that touches your tickers.
+Watches Yahoo Finance India headlines and NSE official corporate filings
+(Online Announcements + Board Meetings RSS) for the NSE stocks you watch or
+hold, prints only what is new since the last check (newest first, in IST),
+alongside today's % move and optional Nifty/Bank Nifty/India VIX Market Pulse.
 
-    python3 news.py                                  # watchlist + plan + portfolio tickers
-    python3 news.py --tickers TSLA NVDA AMD
-    python3 news.py --tickers TSLA --all --hours 72  # everything in the last 3 days, seen or not
-    python3 news.py --no-sec                         # headlines only
-    python3 news.py --no-moves                       # skip the price line per ticker
+    python3 news.py                                  # watchlist + plan + portfolio symbols
+    python3 news.py --tickers RELIANCE TCS INFY
+    python3 news.py --tickers RELIANCE --pulse       # include Nifty 50 / Bank Nifty / India VIX
+    python3 news.py --tickers RELIANCE --all --hours 72
+    python3 news.py --no-nse                         # headlines only
+    python3 news.py --no-moves                       # skip the price line per symbol
 
-Your tickers, when --tickers is not given: every hit in trader/watchlist.json
-(trader-scanner), the symbol in trader/plan.json (trader-exit) and the
-positions in trader/portfolio.json.
+Sources (all public, no API key):
+  - Yahoo Finance India headline RSS:
+    https://feeds.finance.yahoo.com/rss/2.0/headline?s=<SYM>.NS&region=IN&lang=en-IN
+  - NSE Official Corporate Announcements RSS:
+    https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml
+  - NSE Official Board Meetings RSS (upcoming results/dividend/fundraise):
+    https://nsearchives.nseindia.com/content/RSS/Board_Meetings.xml
+  - Yahoo Finance chart (.NS) for today's move vs previous close
+  - Optional --pulse: Yahoo spark for ^NSEI, ^NSEBANK, ^INDIAVIX
 
-Sources, one request each per ticker:
-  - Yahoo Finance headline RSS:
-    https://feeds.finance.yahoo.com/rss/2.0/headline?s=<TICKER>&region=US&lang=en-US
-  - SEC EDGAR filings Atom feed for the company (8-K by default: earnings,
-    executive changes, deals, restatements):
-    https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=<CIK>&type=8-K&count=10&output=atom
-    SEC needs a User-Agent with your name and email (sec_user_agent in
-    trader/config.json or SEC_USER_AGENT). Without one the SEC part is skipped
-    and the tool says so; headlines still run.
+Times print in IST (UTC+05:30). State: trader/state/news.json remembers what
+you have seen (30 days), so each item shows once. Offline: --offline DIR reads
+yahoo-<SYM>.xml, chart-<SYM>.json, nse-announcements.xml, nse-board-meetings.xml
+and pulse.json from DIR.
 
-  - The move: Yahoo Finance's chart endpoint (unofficial, can lag), the last
-    price against yesterday's close:
-    https://query2.finance.yahoo.com/v8/finance/chart/<TICKER>?range=1d&interval=5m
-
-Times print in New York time (ET). State: trader/state/news.json remembers
-what you have seen (30 days), so an item shows once. Offline: --offline DIR
-reads yahoo-<TICKER>.xml, chart-<TICKER>.json, sec-<FORM>-<CIK>.xml and
-company_tickers.json from DIR. The tests use it.
-
-Headlines are leads, not facts: open the story before acting, and treat
-nothing here as advice.
+Headlines are leads, not facts: open the story or NSE PDF before acting, and
+treat nothing here as advice.
 """
 
 import argparse
@@ -49,74 +44,116 @@ import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-YAHOO = "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%s&region=US&lang=en-US"
+YAHOO = "https://feeds.finance.yahoo.com/rss/2.0/headline?s=%s&region=IN&lang=en-IN"
 CHART = "https://%s.finance.yahoo.com/v8/finance/chart/%s?range=1d&interval=5m"
-SEC_FEED = ("https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=%s&type=%s"
-            "&dateb=&owner=include&count=%d&output=atom")
-TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
-PLACEHOLDER = "you@example.com"
-BROWSER_UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0; +https://github.com/Jakeschincariol/day-trader-skill)"
+SPARK = "https://%s.finance.yahoo.com/v7/finance/spark?symbols=%s&range=5d&interval=1d"
+NSE_ANN_RSS = "https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml"
+NSE_BM_RSS = "https://nsearchives.nseindia.com/content/RSS/Board_Meetings.xml"
+BROWSER_UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0-nse; +https://github.com/rkcreations88/day-trader-skill)"
+IST_OFFSET = _dt.timedelta(hours=5, minutes=30)
+IST_TZ = _dt.timezone(IST_OFFSET)
 KEEP_DAYS = 30
 MOVE_PCT = 3.0  # a stock this far from yesterday's close is flagged as moving
 
-ITEMS_8K = {
-    "1.01": "material agreement", "1.02": "agreement ended", "1.03": "bankruptcy",
-    "1.05": "cybersecurity incident", "2.01": "acquisition or sale of assets",
-    "2.02": "earnings results", "2.03": "new debt", "2.04": "debt acceleration",
-    "2.05": "restructuring costs", "2.06": "impairment", "3.01": "delisting notice",
-    "3.02": "unregistered share sale", "3.03": "shareholder rights change",
-    "4.01": "auditor change", "4.02": "past financials no longer reliable",
-    "5.01": "change in control", "5.02": "director or officer change",
-    "5.03": "bylaws or fiscal year change", "5.07": "shareholder vote results",
-    "7.01": "Regulation FD disclosure", "8.01": "other events", "9.01": "exhibits",
-}
-IMPORTANT_ITEMS = {"1.03", "1.05", "2.02", "2.04", "2.06", "3.01", "4.02", "5.01", "5.02"}
-KEYWORDS = [
-    ("earnings", r"\bearnings\b|\bresults\b|\bEPS\b|\bguidance\b|\bforecast\b"),
-    ("analyst", r"\bupgrade[sd]?\b|\bdowngrade[sd]?\b|price target|\boutperform\b|\bunderperform\b"),
-    ("legal", r"\blawsuit\b|\bsued\b|\bprobe\b|\binvestigation\b|\bSEC charges\b|\bantitrust\b|\bjudge\b|\bcourt\b"),
-    ("deal", r"\bacqui(?:re|res|red|sition)\b|\bmerger\b|\bbuyout\b|\btakeover\b|\bdeal\b"),
-    ("capital", r"\bdividend\b|\bbuyback\b|\brepurchase\b|\bstock split\b|\boffering\b"),
-    ("people", r"\bCEO\b|\bCFO\b|\bresign|\bsteps down\b|\bappoint"),
-    ("risk", r"\brecall\b|\bbankrupt|\bdefault\b|\bdelist|\bhack|\bbreach\b|\boutage\b"),
-    ("halt", r"\bhalt(?:s|ed)?\b|\btrading (?:pause|suspen)"),
-    ("regulatory", r"\bFDA\b|\bapproval\b|\bapproves\b|\bclinical\b|\bFTC\b|\bDOJ\b"),
-    ("macro", r"\bFed\b|\bFOMC\b|\bCPI\b|\binflation\b|\bjobs report\b|\bpayrolls\b|\btariffs?\b|\bfutures\b"),
+PULSE_INDICES = [
+    ("^NSEI", "Nifty 50"),
+    ("^NSEBANK", "Bank Nifty"),
+    ("^INDIAVIX", "India VIX"),
 ]
+
+IMPORTANT_NSE_RX = re.compile(
+    r"financial results|outcome of board meeting|board meeting|acquisition|merger|amalgamation|"
+    r"resignation|change in management|key managerial|kmp|dividend|bonus|split|rights issue|"
+    r"buyback|fund raising|qip|preferential|pledge|sebi|rbi|delisting|insolvency|cirp|"
+    r"default|fraud|circuit|asm|gsm|trading window|order win|press release",
+    re.I,
+)
+
+KEYWORDS = [
+    ("earnings", r"\bearnings\b|\bresults\b|\bEPS\b|\bPAT\b|\bEBITDA\b|\bguidance\b|\bQ[1-4]\b|\bfinancial results\b"),
+    ("board", r"\bboard meeting\b|\boutcome of board\b|\bAGM\b|\bEGM\b"),
+    ("analyst", r"\bupgrade[sd]?\b|\bdowngrade[sd]?\b|price target|\btarget price\b|\boutperform\b|\bunderperform\b|\bbrokerage\b"),
+    ("legal", r"\blawsuit\b|\bsued\b|\bprobe\b|\binvestigation\b|\bSEBI\b|\bED\b|\bNCLT\b|\bCCI\b|\bpenalt(?:y|ies)\b|\bcourt\b"),
+    ("deal", r"\bacqui(?:re|res|red|sition)\b|\bmerger\b|\bamalgamation\b|\bbuyout\b|\btakeover\b|\bdeal\b|\bjoint venture\b|\border win\b"),
+    ("capital", r"\bdividend\b|\bbuyback\b|\bbonus\b|\bstock split\b|\bsplit\b|\brights issue\b|\bQIP\b|\bfund ?rais"),
+    ("people", r"\bCEO\b|\bCFO\b|\bMD\b|\bKMP\b|\bpromoter\b|\bresign|\bsteps down\b|\bappoint"),
+    ("risk", r"\brecall\b|\bbankrupt|\bdefault\b|\bdelist|\binsolvenc|\bCIRP\b|\bfraud\b|\bpledge\b|\bhack\b|\bbreach\b"),
+    ("circuit", r"\bcircuit\b|\bhalt(?:s|ed)?\b|\bsuspen|\bASM\b|\bGSM\b|\bF&O ban\b"),
+    ("regulatory", r"\bRBI\b|\bSEBI\b|\bUSFDA\b|\bFDA\b|\bCDSCO\b|\bTRAI\b|\bapproval\b|\bapproves\b"),
+    ("macro", r"\bRBI\b|\bMPC\b|\brepo rate\b|\bCPI\b|\binflation\b|\bGDP\b|\bGST\b|\bNifty\b|\bSensex\b|\bFII\b|\bDII\b|\brupee\b|\bcrude\b"),
+]
+
+CORP_SUFFIX = re.compile(
+    r"\b(?:limited|ltd|private|pvt|india|indian|corporation|corp|enterprises?|industries|holdings?|company|co)\b\.?",
+    re.I,
+)
 
 
 class NewsError(Exception):
     pass
 
 
-# ---------------------------------------------------------------- time
+# ---------------------------------------------------------------- time (IST, UTC+05:30)
 
-def _nth_sunday(year, month, n):
-    d = _dt.date(year, month, 1)
-    d += _dt.timedelta(days=(6 - d.weekday()) % 7)
-    return d + _dt.timedelta(weeks=n - 1)
-
-
-def eastern_offset(utc):
-    """Hours from UTC for New York: -4 in daylight time, -5 otherwise (US rule since 2007)."""
-    y = utc.year
-    start = _dt.datetime.combine(_nth_sunday(y, 3, 2), _dt.time(7, 0))   # 2:00 EST
-    end = _dt.datetime.combine(_nth_sunday(y, 11, 1), _dt.time(6, 0))    # 2:00 EDT
-    naive = utc.replace(tzinfo=None)
-    return -4 if start <= naive < end else -5
-
-
-def to_eastern(utc):
-    """Aware or naive UTC -> naive New York wall-clock time."""
+def to_ist(utc):
+    """Aware or naive UTC -> naive IST wall-clock time."""
     if utc.tzinfo is not None:
         utc = utc.astimezone(_dt.timezone.utc)
-    return utc.replace(tzinfo=None) + _dt.timedelta(hours=eastern_offset(utc))
+    return utc.replace(tzinfo=None) + IST_OFFSET
 
 
-# ---------------------------------------------------------------- inputs
+def parse_time(value):
+    """RFC 822 (Yahoo RSS), ISO 8601, or NSE RSS IST date ('12-Dec-2026 16:03:29') -> aware UTC."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y %H:%M", "%d-%B-%Y %H:%M:%S", "%d-%m-%Y %H:%M:%S"):
+        try:
+            d = _dt.datetime.strptime(value, fmt).replace(tzinfo=IST_TZ)
+            return d.astimezone(_dt.timezone.utc)
+        except ValueError:
+            pass
+    try:
+        d = email.utils.parsedate_to_datetime(value)
+    except (TypeError, ValueError, IndexError):
+        d = None
+    if d is None:
+        try:
+            v = value
+            if v.upper().endswith(" IST"):
+                d = _dt.datetime.fromisoformat(v[:-4].strip()).replace(tzinfo=IST_TZ)
+            else:
+                d = _dt.datetime.fromisoformat(v.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=IST_TZ)
+    return d.astimezone(_dt.timezone.utc)
+
+
+# ---------------------------------------------------------------- symbols & inputs
+
+def normalize_symbol(sym):
+    s = (sym or "").strip().upper()
+    if s.startswith("NSE:"):
+        s = s[4:]
+    if s.endswith(".NS") or s.endswith(".BO"):
+        s = s[:-3]
+    return s
+
+
+def yahoo_symbol(ticker):
+    s = normalize_symbol(ticker)
+    return s if s.startswith("^") else (s + ".NS")
+
+
+def _q(ysym):
+    return urllib.parse.quote(ysym, safe=".")
+
 
 def load_json(path):
     if path and os.path.isfile(path):
@@ -125,59 +162,66 @@ def load_json(path):
     return None
 
 
+def universe_names(path="trader/universe.txt"):
+    """{SYMBOL: Company Name} from trader/universe.txt (one SYMBOL|Name per line)."""
+    out = {}
+    if path and os.path.isfile(path):
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            for ln in fh:
+                ln = ln.strip()
+                if not ln or ln.startswith("#") or "|" not in ln:
+                    continue
+                sym, name = ln.split("|", 1)
+                sym = normalize_symbol(sym)
+                if sym and name.strip():
+                    out[sym] = name.strip()
+    return out
+
+
 def watch_from_files(portfolio="trader/portfolio.json", watchlist="trader/watchlist.json",
-                     plan="trader/plan.json"):
-    """{ticker: name or None}: the scanner's hits, the planned trade and your holdings."""
+                     plan="trader/plan.json", universe="trader/universe.txt"):
+    """{SYMBOL: company_name or None}: scanner hits, planned trade and holdings."""
+    names = universe_names(universe)
     out = {}
     wl = load_json(watchlist) or {}
     for h in wl.get("hits", []):
         sym = h.get("symbol") or h.get("ticker")
         if sym:
-            out[sym.upper()] = h.get("name")
+            ns = normalize_symbol(sym)
+            out[ns] = h.get("name") or names.get(ns)
     pl = load_json(plan) or {}
     if pl.get("symbol"):
-        out.setdefault(pl["symbol"].upper(), pl.get("name"))
+        ns = normalize_symbol(pl["symbol"])
+        out.setdefault(ns, pl.get("name") or names.get(ns))
     pf = load_json(portfolio) or {}
     for p in pf.get("positions", []):
-        sym = p.get("ticker") or p.get("symbol")
+        sym = p.get("tradingsymbol") or p.get("ticker") or p.get("symbol")
         if sym:
-            out[sym.upper()] = p.get("name") or out.get(sym.upper())
+            ns = normalize_symbol(sym)
+            out[ns] = p.get("name") or out.get(ns) or names.get(ns)
     return out
-
-
-def sec_user_agent(cli=None, config="trader/config.json"):
-    ua = (cli or os.environ.get("SEC_USER_AGENT") or "").strip()
-    if not ua:
-        cfg = load_json(config) or {}
-        ua = str(cfg.get("sec_user_agent") or "").strip()
-    if not ua or "@" not in ua or PLACEHOLDER in ua:
-        return None
-    return ua
 
 
 # ---------------------------------------------------------------- fetching
 
 class Fetcher(object):
-    def __init__(self, sec_ua=None, offline=None, pause=0.15):
-        self.sec_ua = sec_ua
+    def __init__(self, offline=None, pause=0.15):
         self.offline = offline
         self.pause = pause
         self._last = 0.0
 
-    def get(self, url, name, sec=False):
+    def get(self, url, name):
         if self.offline:
             path = os.path.join(self.offline, name)
             if not os.path.isfile(path):
                 raise NewsError("offline: no file %s" % path)
             with open(path, "rb") as fh:
                 return fh.read()
-        if sec and not self.sec_ua:
-            raise NewsError("no SEC User-Agent set")
         gap = time.time() - self._last
         if gap < self.pause:
             time.sleep(self.pause - gap)
         self._last = time.time()
-        headers = {"User-Agent": self.sec_ua if sec else BROWSER_UA, "Accept-Encoding": "gzip"}
+        headers = {"User-Agent": BROWSER_UA, "Accept-Encoding": "gzip"}
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
@@ -189,21 +233,6 @@ class Fetcher(object):
             raise NewsError("HTTP %s for %s" % (exc.code, url))
         except urllib.error.URLError as exc:
             raise NewsError("could not reach %s: %s" % (url, exc.reason))
-
-
-def yahoo_symbol(ticker):
-    return ticker.upper().replace(".", "-")
-
-
-def cik_map(fetcher, state):
-    """ticker -> 10-digit CIK, from SEC's company_tickers.json (cached in state)."""
-    cached = state.setdefault("ciks", {})
-    if cached:
-        return cached
-    data = json.loads(fetcher.get(TICKERS_URL, "company_tickers.json", sec=True).decode("utf-8"))
-    for v in data.values():
-        cached.setdefault(v["ticker"].upper().replace("-", "."), str(v["cik_str"]).zfill(10))
-    return cached
 
 
 # ---------------------------------------------------------------- parsing
@@ -219,27 +248,8 @@ def _text(el, name):
     return ""
 
 
-def parse_time(value):
-    """RFC 822 (RSS) or ISO 8601 (Atom) -> aware UTC datetime, or None."""
-    value = (value or "").strip()
-    if not value:
-        return None
-    try:
-        d = email.utils.parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
-        d = None
-    if d is None:
-        try:
-            d = _dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-        except ValueError:
-            return None
-    if d.tzinfo is None:
-        d = d.replace(tzinfo=_dt.timezone.utc)
-    return d.astimezone(_dt.timezone.utc)
-
-
 def parse_rss(data, ticker):
-    """Yahoo headline RSS -> items."""
+    """Yahoo India headline RSS -> items."""
     try:
         root = ET.fromstring(data)
     except ET.ParseError as exc:
@@ -249,47 +259,67 @@ def parse_rss(data, ticker):
         title = _text(it, "title")
         link = _text(it, "link")
         guid = _text(it, "guid") or link
-        out.append({"id": "rss:" + guid, "source": "Yahoo Finance", "kind": "headline",
+        out.append({"id": "rss:" + guid, "source": "Yahoo India", "kind": "headline",
                     "ticker": ticker, "title": title, "summary": _text(it, "description"),
                     "link": link, "time": parse_time(_text(it, "pubDate"))})
     return out
 
 
-def parse_sec_atom(data, ticker):
-    """EDGAR company filings Atom -> items."""
+def _norm_company(text):
+    s = CORP_SUFFIX.sub(" ", (text or "").lower())
+    return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
+
+
+def _match_nse_symbol(title, desc, link, watch):
+    """Match an NSE RSS item to watched symbols by PDF link prefix, symbol token, or company name."""
+    matched = []
+    fname = os.path.basename(urllib.parse.urlparse(link or "").path).upper()
+    title_norm = _norm_company(title)
+    hay_upper = ("%s %s" % (title or "", desc or "")).upper()
+    for sym, cname in watch.items():
+        if fname.startswith(sym + "_") or ("/" + sym + "_") in (link or "").upper():
+            matched.append(sym)
+            continue
+        if cname:
+            cn = _norm_company(cname)
+            if cn and len(cn) >= 4 and (cn == title_norm or cn in title_norm or title_norm in cn):
+                matched.append(sym)
+                continue
+        if len(sym) >= 3 and re.search(r"(?<![A-Z0-9])%s(?![A-Z0-9])" % re.escape(sym), hay_upper):
+            matched.append(sym)
+    return sorted(set(matched))
+
+
+def parse_nse_rss(data, watch, source_label="NSE Filing", kind="filing"):
+    """NSE Online_announcements.xml or Board_Meetings.xml -> matched items for watched symbols."""
     try:
         root = ET.fromstring(data)
     except ET.ParseError as exc:
-        raise NewsError("SEC feed for %s is not valid XML: %s" % (ticker, exc))
-    company = ""
-    for el in root.iter():
-        if _local(el.tag) == "conformed-name":
-            company = (el.text or "").strip()
-            break
+        raise NewsError("%s XML is not valid: %s" % (source_label, exc))
     out = []
-    for entry in root.iter():
-        if _local(entry.tag) != "entry":
+    for it in root.iter("item"):
+        title = _text(it, "title")
+        desc = _text(it, "description")
+        link = _text(it, "link")
+        pub = _text(it, "pubDate")
+        hits = _match_nse_symbol(title, desc, link, watch)
+        if not hits:
             continue
-        form = _text(entry, "filing-type")
-        acc = _text(entry, "accession-number")
-        items = re.findall(r"\d+\.\d+", _text(entry, "items-desc"))
-        labels = [ITEMS_8K.get(i, "item " + i) for i in items if i != "9.01"]
-        link = ""
-        for c in entry.iter():
-            if _local(c.tag) == "link":
-                link = c.get("href", "")
-        title = "%s filed a %s" % (company or ticker, form)
-        if labels:
-            title += ": " + ", ".join(labels)
-        out.append({"id": "sec:" + acc, "source": "SEC EDGAR", "kind": "filing", "form": form,
-                    "ticker": ticker, "title": title, "summary": _text(entry, "form-name"),
-                    "items": items, "important": bool(set(items) & IMPORTANT_ITEMS),
-                    "link": link, "time": parse_time(_text(entry, "updated"))})
+        subject = ""
+        m = re.search(r"\|\s*SUBJECT:\s*(.+)$", desc, re.I)
+        if m:
+            subject = m.group(1).strip()
+        headline = "%s: %s" % (title, subject) if subject else ("%s - %s" % (title, desc[:120].strip()) if desc else title)
+        guid = _text(it, "guid") or ("%s|%s|%s" % (link, title, pub))
+        imp = bool(IMPORTANT_NSE_RX.search(subject + " " + desc)) or kind == "board_meeting"
+        out.append({"id": "nse:" + guid, "source": source_label, "kind": kind,
+                    "ticker": hits[0], "touches": hits, "title": headline, "summary": desc,
+                    "important": imp, "link": link, "time": parse_time(pub)})
     return out
 
 
 def parse_chart(data, ticker):
-    """Yahoo chart JSON -> {"ticker", "price", "prev_close", "pct", "time"} or raise."""
+    """Yahoo chart JSON -> {"ticker", "price", "prev_close", "pct", "time"}."""
     try:
         doc = json.loads(data.decode("utf-8") if isinstance(data, bytes) else data)
         meta = doc["chart"]["result"][0]["meta"]
@@ -312,11 +342,11 @@ def collect_moves(fetcher, watch, errors=None):
         name = "chart-%s.json" % t
         try:
             try:
-                data = fetcher.get(CHART % ("query2", yahoo_symbol(t)), name)
+                data = fetcher.get(CHART % ("query2", _q(yahoo_symbol(t))), name)
             except NewsError as exc:
                 if fetcher.offline or not re.search(r"HTTP (429|5\d\d)", str(exc)):
                     raise
-                data = fetcher.get(CHART % ("query1", yahoo_symbol(t)), name)
+                data = fetcher.get(CHART % ("query1", _q(yahoo_symbol(t))), name)
             out.append(parse_chart(data, t))
         except NewsError as exc:
             if not (fetcher.offline and "no file" in str(exc)):
@@ -324,35 +354,71 @@ def collect_moves(fetcher, watch, errors=None):
     return out
 
 
+def collect_pulse(fetcher, errors=None):
+    """Fetch Nifty 50, Bank Nifty and India VIX via Yahoo spark."""
+    errors = [] if errors is None else errors
+    syms = [s for s, _ in PULSE_INDICES]
+    qsyms = ",".join(_q(s) for s in syms)
+    try:
+        try:
+            raw = fetcher.get(SPARK % ("query2", qsyms), "pulse.json")
+        except NewsError as exc:
+            if fetcher.offline or not re.search(r"HTTP (429|5\d\d)", str(exc)):
+                raise
+            raw = fetcher.get(SPARK % ("query1", qsyms), "pulse.json")
+        doc = json.loads(raw.decode("utf-8"))
+        by_sym = {}
+        for item in (doc.get("spark") or {}).get("result") or []:
+            resp = (item.get("response") or [{}])[0]
+            meta = resp.get("meta") or {}
+            sym = item.get("symbol") or meta.get("symbol")
+            price = meta.get("regularMarketPrice")
+            prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+            if sym and price is not None:
+                chg = round((float(price) / float(prev) - 1) * 100, 2) if prev else None
+                by_sym[sym.upper()] = {"price": round(float(price), 2), "pct": chg}
+        out = []
+        for sym, label in PULSE_INDICES:
+            info = by_sym.get(sym, {})
+            out.append({"symbol": sym, "name": label, "price": info.get("price"), "pct": info.get("pct")})
+        return out
+    except (NewsError, ValueError, KeyError, TypeError) as exc:
+        if not (fetcher.offline and "no file" in str(exc)):
+            errors.append("market pulse: %s" % exc)
+        return []
+
+
 def mention_patterns(watch):
     pats = {}
     for t, name in watch.items():
-        alts = [r"\(%s\)" % re.escape(t), r"\$%s\b" % re.escape(t),
-                r"\b(?:NYSE|NASDAQ|Nasdaq)\s*:\s*%s\b" % re.escape(t)]
-        if name and len(name) >= 4:
-            alts.append(r"\b%s\b" % re.escape(name).replace(r"\ ", r"[\s-]"))
-        pats[t] = re.compile("|".join(alts))
+        alts = [r"\(%s\)" % re.escape(t), r"\bNSE\s*:\s*%s\b" % re.escape(t),
+                r"\b%s\.NS\b" % re.escape(t)]
+        if name:
+            cn = _norm_company(name)
+            if len(cn) >= 4:
+                alts.append(r"\b%s\b" % re.escape(cn).replace(r"\ ", r"[\s-]+"))
+        pats[t] = re.compile("|".join(alts), re.I)
     return pats
 
 
 def tag(items, watch):
-    """Which of your tickers each item touches, and why it matters."""
     pats = mention_patterns(watch)
     for it in items:
         hay = "%s %s" % (it["title"], it.get("summary") or "")
-        touches = {it["ticker"]} if it["ticker"] in watch else set()
+        touches = set(it.get("touches") or [])
+        if it.get("ticker") in watch:
+            touches.add(it["ticker"])
         for t, rx in pats.items():
             if rx.search(hay):
                 touches.add(t)
         it["touches"] = sorted(touches)
         it["tags"] = [label for label, rx in KEYWORDS if re.search(rx, hay, re.I)]
-        if it["kind"] == "filing" and "2.02" in it.get("items", []) and "earnings" not in it["tags"]:
-            it["tags"].insert(0, "earnings")
+        if it["kind"] == "board_meeting" and "board" not in it["tags"]:
+            it["tags"].insert(0, "board")
     return items
 
 
 def dedupe(items):
-    """One item per story: same id, or same link, or same title the same day."""
     seen, out = {}, []
     for it in items:
         keys = [it["id"], it["link"],
@@ -378,41 +444,32 @@ def fingerprint(it):
 
 # ---------------------------------------------------------------- the check
 
-def collect(fetcher, watch, state, sec=True, forms=("8-K",), count=10, errors=None):
+def collect(fetcher, watch, state, nse=True, errors=None):
     errors = [] if errors is None else errors
     items = []
     for t in sorted(watch):
         try:
-            items += parse_rss(fetcher.get(YAHOO % yahoo_symbol(t), "yahoo-%s.xml" % t), t)
+            items += parse_rss(fetcher.get(YAHOO % _q(yahoo_symbol(t)), "yahoo-%s.xml" % t), t)
         except NewsError as exc:
             errors.append("headlines for %s: %s" % (t, exc))
-    if sec:
-        try:
-            ciks = cik_map(fetcher, state)
-        except NewsError as exc:
-            errors.append("SEC ticker list: %s" % exc)
-            ciks = {}
-        for t in sorted(watch):
-            cik = ciks.get(t)
-            if not cik:
-                if ciks:
-                    errors.append("no SEC CIK for %s" % t)
-                continue
-            for form in forms:
-                try:
-                    data = fetcher.get(SEC_FEED % (cik, form, count),
-                                       "sec-%s-%s.xml" % (form, cik), sec=True)
-                    items += parse_sec_atom(data, t)
-                except NewsError as exc:
-                    errors.append("SEC %s for %s: %s" % (form, t, exc))
+    if nse:
+        for url, fname, label, kind in (
+            (NSE_ANN_RSS, "nse-announcements.xml", "NSE Filing", "filing"),
+            (NSE_BM_RSS, "nse-board-meetings.xml", "NSE Board", "board_meeting"),
+        ):
+            try:
+                data = fetcher.get(url, fname)
+                items += parse_nse_rss(data, watch, label, kind)
+            except NewsError as exc:
+                if not (fetcher.offline and "no file" in str(exc)):
+                    errors.append("%s feed: %s" % (label, exc))
     return items
 
 
 def select(items, state, now, hours=48, show_all=False):
-    """Items within the window; only unseen ones unless show_all."""
     seen = state.setdefault("seen", {})
     cutoff = now - _dt.timedelta(hours=hours)
-    ahead = now + _dt.timedelta(minutes=10)  # a pinned --now: nothing from after it
+    ahead = now + _dt.timedelta(minutes=10)
     out = []
     for it in items:
         if it["time"] is not None and (it["time"] < cutoff or it["time"] > ahead):
@@ -439,24 +496,39 @@ def render_moves(moves, move_pct=MOVE_PCT):
     out = []
     for m in moves:
         flag = "MOVING" if abs(m["pct"]) >= move_pct else ""
-        when = (" at %s ET" % to_eastern(m["time"]).strftime("%H:%M")) if m.get("time") else ""
-        out.append("%-6s %s %+.2f%% vs yesterday's close %s%s  %s" % (
+        when = (" at %s IST" % to_ist(m["time"]).strftime("%H:%M")) if m.get("time") else ""
+        out.append("%-12s \u20b9%s %+.2f%% vs prev close \u20b9%s%s  %s" % (
             m["ticker"], "{:,.2f}".format(m["price"]), m["pct"], "{:,.2f}".format(m["prev_close"]),
             when, flag))
     return out
 
 
-def render(items, errors, now, moves=None, move_pct=MOVE_PCT):
-    out = render_moves(moves or [], move_pct)
+def render_pulse(pulse):
+    if not pulse:
+        return []
+    parts = []
+    for p in pulse:
+        if p.get("price") is None:
+            continue
+        chg = (" (%+.2f%%)" % p["pct"]) if p.get("pct") is not None else ""
+        parts.append("%s %s%s" % (p["name"], "{:,.2f}".format(p["price"]), chg))
+    return ["Market Pulse: " + " | ".join(parts)] if parts else []
+
+
+def render(items, errors, now, moves=None, move_pct=MOVE_PCT, pulse=None):
+    out = render_pulse(pulse or [])
     if out:
         out.append("")
+    mv = render_moves(moves or [], move_pct)
+    if mv:
+        out += mv + [""]
     if not items:
         out.append("Nothing new.")
     for it in items:
-        when = to_eastern(it["time"]).strftime("%Y-%m-%d %H:%M ET") if it["time"] else "time unknown"
+        when = to_ist(it["time"]).strftime("%Y-%m-%d %H:%M IST") if it["time"] else "time unknown"
         mark = "!" if it.get("important") else " "
         who = ",".join(it["touches"]) or it["ticker"]
-        out.append("%s %s  %-11s %-13s %s" % (mark, when, who, it["source"], it["title"]))
+        out.append("%s %s  %-12s %-11s %s" % (mark, when, who, it["source"], it["title"]))
         extra = []
         if it["tags"]:
             extra.append("tags: " + ", ".join(it["tags"]))
@@ -464,8 +536,8 @@ def render(items, errors, now, moves=None, move_pct=MOVE_PCT):
         out.append("      " + "  ".join(extra))
     for e in errors:
         out.append("note: %s" % e)
-    out.append("Checked %s. Headlines are leads, not facts; open the story before acting. "
-               "Not financial advice." % to_eastern(now).strftime("%Y-%m-%d %H:%M ET"))
+    out.append("Checked %s. Headlines are leads, not facts; open the story or NSE PDF before acting. "
+               "Not financial advice." % to_ist(now).strftime("%Y-%m-%d %H:%M IST"))
     return "\n".join(out) + "\n"
 
 
@@ -480,57 +552,51 @@ def _json_ready(items):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    ap.add_argument("--tickers", nargs="*", help="default: watchlist + plan + portfolio")
+    ap.add_argument("--tickers", nargs="*", help="NSE symbols (default: watchlist + plan + portfolio)")
     ap.add_argument("--portfolio", default="trader/portfolio.json")
     ap.add_argument("--watchlist", default="trader/watchlist.json")
     ap.add_argument("--plan", default="trader/plan.json")
+    ap.add_argument("--universe", default="trader/universe.txt", help="SYMBOL|Name list for NSE RSS matching")
     ap.add_argument("--state", default="trader/state/news.json")
     ap.add_argument("--hours", type=float, default=48, help="ignore items older than this")
     ap.add_argument("--all", action="store_true", help="show seen items too")
-    ap.add_argument("--forms", default="8-K", help="SEC forms to watch, comma separated")
-    ap.add_argument("--no-sec", action="store_true", help="headlines only")
-    ap.add_argument("--no-moves", action="store_true", help="skip the price line per ticker")
+    ap.add_argument("--no-nse", action="store_true", help="Yahoo India headlines only (skip NSE RSS)")
+    ap.add_argument("--no-moves", action="store_true", help="skip the price line per symbol")
+    ap.add_argument("--pulse", action="store_true", help="include Nifty 50 / Bank Nifty / India VIX pulse")
     ap.add_argument("--move-pct", type=float, default=MOVE_PCT, help="flag a move this big (percent)")
-    ap.add_argument("--user-agent", help="SEC User-Agent: \"Your Name you@example.com\"")
-    ap.add_argument("--config", default="trader/config.json")
     ap.add_argument("--offline", metavar="DIR")
-    ap.add_argument("--now", help="ISO time, for reproducible runs")
+    ap.add_argument("--now", help="ISO or IST time, for reproducible runs")
     ap.add_argument("--dry-run", action="store_true", help="do not update the state file")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args(argv)
 
+    names = universe_names(args.universe)
     if args.tickers:
-        watch = {t.upper(): None for t in args.tickers}
-        known = watch_from_files(args.portfolio, args.watchlist, args.plan)
+        watch = {normalize_symbol(t): names.get(normalize_symbol(t)) for t in args.tickers}
+        known = watch_from_files(args.portfolio, args.watchlist, args.plan, args.universe)
         watch.update({t: known[t] for t in watch if known.get(t)})
     else:
-        watch = watch_from_files(args.portfolio, args.watchlist, args.plan)
+        watch = watch_from_files(args.portfolio, args.watchlist, args.plan, args.universe)
     if not watch:
-        print("news: no tickers. Pass --tickers, or run /trader-scanner first (it writes "
+        print("news: no NSE symbols. Pass --tickers, or run /trader-scanner first (it writes "
               "trader/watchlist.json).", file=sys.stderr)
         return 2
     now = parse_time(args.now) if args.now else _dt.datetime.now(_dt.timezone.utc)
     state = load_json(args.state) or {}
     errors = []
-    ua = sec_user_agent(args.user_agent, args.config)
-    sec = not args.no_sec
-    if sec and not ua and not args.offline:
-        errors.append("SEC filings skipped: set sec_user_agent in trader/config.json or "
-                      "SEC_USER_AGENT (\"Your Name you@example.com\") to include them")
-        sec = False
-    fetcher = Fetcher(ua, offline=args.offline)
-    forms = [f.strip().upper() for f in args.forms.split(",") if f.strip()]
-    items = collect(fetcher, watch, state, sec=sec, forms=forms, errors=errors)
+    fetcher = Fetcher(offline=args.offline)
+    items = collect(fetcher, watch, state, nse=not args.no_nse, errors=errors)
     items = dedupe(tag(items, watch))
     shown = select(items, state, now, hours=args.hours, show_all=args.all)
     moves = [] if args.no_moves else collect_moves(fetcher, watch, errors)
+    pulse = collect_pulse(fetcher, errors) if args.pulse else []
     if args.json:
         mv = [dict(m, time=m["time"].isoformat() if m.get("time") else None,
                    moving=abs(m["pct"]) >= args.move_pct) for m in moves]
-        print(json.dumps({"checked": now.isoformat(), "moves": mv, "items": _json_ready(shown),
-                          "notes": errors}, indent=2))
+        print(json.dumps({"checked": now.isoformat(), "exchange": "NSE", "pulse": pulse,
+                          "moves": mv, "items": _json_ready(shown), "notes": errors}, indent=2))
     else:
-        sys.stdout.write(render(shown, errors, now, moves, args.move_pct))
+        sys.stdout.write(render(shown, errors, now, moves, args.move_pct, pulse))
     if not args.dry_run:
         remember(items, state, now)
         folder = os.path.dirname(args.state)

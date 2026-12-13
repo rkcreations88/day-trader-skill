@@ -1,9 +1,9 @@
 {
   "rules": [
     {"id": "opening-bell", "type": "opening_bell"},
-    {"id": "tsla-plan-stop", "symbol": "TSLA", "type": "stop", "price": 358.32, "note": "plan stop: opening-range midpoint", "date": "2026-10-19"},
-    {"id": "tsla-plan-target", "symbol": "TSLA", "type": "target", "price": 370.04, "note": "plan target: 1R (one times the risk)", "date": "2026-10-19"},
-    {"id": "tsla-flat-by", "symbol": "TSLA", "type": "time", "at": "15:55", "label": "flat by close", "before_close": true, "date": "2026-10-19"},
-    {"id": "tsla-move-3", "symbol": "TSLA", "type": "pct_move", "pct": 3}
+    {"id": "reliance-plan-stop", "symbol": "RELIANCE", "type": "stop", "price": 1278.0, "note": "plan stop: opening-range midpoint", "date": "2026-12-11"},
+    {"id": "reliance-plan-target", "symbol": "RELIANCE", "type": "target", "price": 1293.0, "note": "plan target: 1R (one times the risk)", "date": "2026-12-11"},
+    {"id": "reliance-flat-by", "symbol": "RELIANCE", "type": "time", "at": "15:15", "label": "flat by close", "date": "2026-12-11"},
+    {"id": "reliance-move-3", "symbol": "RELIANCE", "type": "pct_move", "pct": 3}
   ]
 }

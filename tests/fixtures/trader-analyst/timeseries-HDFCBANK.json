@@ -1,0 +1,35 @@
+{
+  "timeseries": {
+    "result": [
+      {
+        "meta": {"symbol": ["HDFCBANK.NS"], "type": ["quarterlyOperatingRevenue"]},
+        "quarterlyOperatingRevenue": [
+          {"asOfDate": "2025-03-31", "currencyCode": "INR", "reportedValue": {"raw": 953058900000.0}},
+          {"asOfDate": "2025-06-30", "currencyCode": "INR", "reportedValue": {"raw": 853464600000.0}}
+        ]
+      },
+      {
+        "meta": {"symbol": ["HDFCBANK.NS"], "type": ["quarterlyNetIncome"]},
+        "quarterlyNetIncome": [
+          {"asOfDate": "2025-03-31", "currencyCode": "INR", "reportedValue": {"raw": 153934600000.0}},
+          {"asOfDate": "2025-06-30", "currencyCode": "INR", "reportedValue": {"raw": 162579100000.0}}
+        ]
+      },
+      {
+        "meta": {"symbol": ["HDFCBANK.NS"], "type": ["annualOperatingRevenue"]},
+        "annualOperatingRevenue": [
+          {"asOfDate": "2025-03-31", "currencyCode": "INR", "reportedValue": {"raw": 2371508200000.0}},
+          {"asOfDate": "2026-03-31", "currencyCode": "INR", "reportedValue": {"raw": 2495617500000.0}}
+        ]
+      },
+      {
+        "meta": {"symbol": ["HDFCBANK.NS"], "type": ["annualNetIncome"]},
+        "annualNetIncome": [
+          {"asOfDate": "2025-03-31", "currencyCode": "INR", "reportedValue": {"raw": 673508300000.0}},
+          {"asOfDate": "2026-03-31", "currencyCode": "INR", "reportedValue": {"raw": 704793400000.0}}
+        ]
+      }
+    ],
+    "error": null
+  }
+}

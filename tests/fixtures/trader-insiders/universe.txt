@@ -1,0 +1,6 @@
+RELIANCE|Reliance Industries Limited
+HDFCBANK|HDFC Bank Limited
+ICICIBANK|ICICI Bank Limited
+INFY|Infosys Limited
+TCS|Tata Consultancy Services Limited
+SBIN|State Bank of India

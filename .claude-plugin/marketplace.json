@@ -1,18 +1,18 @@
 {
   "$schema": "https://anthropic.com/claude-code/marketplace.schema.json",
   "name": "day-trader-skill",
-  "description": "The Day Trader skill pack for Claude: the Trader skill v2",
+  "description": "The Day Trader skill pack for Claude (NSE India edition)",
   "owner": {
-    "name": "Jake Schincariol",
-    "url": "https://opusjake.ai"
+    "name": "rkcreations88",
+    "url": "https://github.com/rkcreations88/day-trader-skill"
   },
   "plugins": [
     {
       "name": "day-trader-skill",
-      "description": "Eleven Claude skills for day trading: a chart scanner, a news monitor, an entry timer, an exit planner, a time machine that replays 10,000 sessions, a risk manager, a budget manager, an order executor (paper by default, never without your yes), price alerts, an earnings analyst and a Pelosi tracker.",
+      "description": "Eleven Claude skills for Indian (NSE) day trading: chart scanner with Nifty/India VIX pulse, NSE news and corporate filings monitor, bar-by-bar entry timer, NSE-tick exit planner, 10,000-replay Time Machine, INR risk manager, budget and exact Indian charges calculator, Zerodha Kite / local paper order executor, IST price alerts, INR Crores earnings analyst, and NSE Bulk/Block Deals + SEBI PIT/SAST + FII/DII Participant OI tracker.",
       "source": "./",
       "category": "productivity",
-      "homepage": "https://github.com/Jakeschincariol/day-trader-skill"
+      "homepage": "https://github.com/rkcreations88/day-trader-skill"
     }
   ]
 }

@@ -1,0 +1,19 @@
+{
+  "spark": {
+    "result": [
+      {
+        "symbol": "^NSEI",
+        "response": [{"meta": {"symbol": "^NSEI", "regularMarketPrice": 24850.5, "chartPreviousClose": 24610.0}}]
+      },
+      {
+        "symbol": "^NSEBANK",
+        "response": [{"meta": {"symbol": "^NSEBANK", "regularMarketPrice": 52400.0, "chartPreviousClose": 52100.0}}]
+      },
+      {
+        "symbol": "^INDIAVIX",
+        "response": [{"meta": {"symbol": "^INDIAVIX", "regularMarketPrice": 14.25, "chartPreviousClose": 14.80}}]
+      }
+    ],
+    "error": null
+  }
+}

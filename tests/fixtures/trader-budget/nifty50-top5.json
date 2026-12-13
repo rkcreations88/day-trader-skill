@@ -1,0 +1,31 @@
+{
+  "source": "NSE Nifty 50 top 5 heavyweights",
+  "as_of": "2026-12-11",
+  "weights": [
+    {
+      "ticker": "HDFCBANK",
+      "name": "HDFC Bank Limited",
+      "weight": 28.5
+    },
+    {
+      "ticker": "RELIANCE",
+      "name": "Reliance Industries Limited",
+      "weight": 24.0
+    },
+    {
+      "ticker": "ICICIBANK",
+      "name": "ICICI Bank Limited",
+      "weight": 20.5
+    },
+    {
+      "ticker": "INFY",
+      "name": "Infosys Limited",
+      "weight": 15.0
+    },
+    {
+      "ticker": "TCS",
+      "name": "Tata Consultancy Services Limited",
+      "weight": 12.0
+    }
+  ]
+}

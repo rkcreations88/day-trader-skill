@@ -1,0 +1,37 @@
+{
+  "spark": {
+    "result": [
+      {
+        "symbol": "^NSEI",
+        "response": [
+          {
+            "meta": {"currency": "INR", "symbol": "^NSEI", "regularMarketPrice": 24850.5, "chartPreviousClose": 24610.0},
+            "timestamp": [1796874300, 1796960700],
+            "indicators": {"quote": [{"close": [24610.0, 24850.5]}]}
+          }
+        ]
+      },
+      {
+        "symbol": "^NSEBANK",
+        "response": [
+          {
+            "meta": {"currency": "INR", "symbol": "^NSEBANK", "regularMarketPrice": 52400.0, "chartPreviousClose": 52100.0},
+            "timestamp": [1796874300, 1796960700],
+            "indicators": {"quote": [{"close": [52100.0, 52400.0]}]}
+          }
+        ]
+      },
+      {
+        "symbol": "^INDIAVIX",
+        "response": [
+          {
+            "meta": {"currency": "INR", "symbol": "^INDIAVIX", "regularMarketPrice": 14.25, "chartPreviousClose": 14.80},
+            "timestamp": [1796874300, 1796960700],
+            "indicators": {"quote": [{"close": [14.80, 14.25]}]}
+          }
+        ]
+      }
+    ],
+    "error": null
+  }
+}

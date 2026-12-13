@@ -1,0 +1,68 @@
+{
+  "created_by": "trader-budget",
+  "created_at": "2026-12-11T04:30:00Z",
+  "exchange": "NSE",
+  "currency": "INR",
+  "orders": [
+    {
+      "variety": "regular",
+      "exchange": "NSE",
+      "tradingsymbol": "RELIANCE",
+      "transaction_type": "BUY",
+      "quantity": 40,
+      "product": "MIS",
+      "order_type": "MARKET",
+      "validity": "DAY",
+      "stop_loss": {
+        "variety": "regular",
+        "exchange": "NSE",
+        "tradingsymbol": "RELIANCE",
+        "transaction_type": "SELL",
+        "quantity": 40,
+        "product": "MIS",
+        "order_type": "SL",
+        "validity": "DAY",
+        "trigger_price": 1278.0,
+        "price": 1276.7
+      },
+      "take_profit": {
+        "variety": "regular",
+        "exchange": "NSE",
+        "tradingsymbol": "RELIANCE",
+        "transaction_type": "SELL",
+        "quantity": 40,
+        "product": "MIS",
+        "order_type": "LIMIT",
+        "validity": "DAY",
+        "price": 1293.0
+      },
+      "charges": {
+        "product": "MIS",
+        "turnover": 103140.0,
+        "brokerage": 30.94,
+        "stt": 12.93,
+        "exchange_txn": 3.06,
+        "sebi": 0.1,
+        "stamp": 1.54,
+        "gst": 6.14,
+        "total": 54.71,
+        "breakeven": 1286.87,
+        "points_to_breakeven": 1.37
+      },
+      "why": "opening-range breakout on NSE:RELIANCE: 40 shares (MIS)",
+      "plan": {
+        "entry": 1285.5,
+        "stop": 1278.0,
+        "target": 1293.0,
+        "risk_per_share": 7.5,
+        "max_loss": 300.0,
+        "net_max_loss": 354.5,
+        "net_reward_risk": 0.69,
+        "breakeven": 1286.87,
+        "setup": "orb",
+        "entry_time": "10:00 AM",
+        "flat_by": "15:15"
+      }
+    }
+  ]
+}

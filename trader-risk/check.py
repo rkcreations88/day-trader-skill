@@ -1,175 +1,182 @@
 #!/usr/bin/env python3
-"""Pre-trade risk check for trader-risk. Standard library only, no network.
+"""Pre-trade risk check for trader-risk (NSE India). Standard library only, no network.
 
-Reads the proposed orders (trader/orders.json) and checks every one against
-your rules (trader/config.json), your account (trader/portfolio.json),
+Reads proposed NSE / Zerodha Kite orders (trader/orders.json) and checks every
+one against your INR rules (trader/config.json), account (trader/portfolio.json),
 prices (trader/prices.json) and what was placed today (trader/state/broker.json).
-Each order gets PASS or BLOCK with the reasons. Orders are checked in file
-order as if each PASS had filled, so buys that are fine one by one but break
-a limit together are caught.
+Each order gets PASS or BLOCK with reasons. Orders are checked in file order as
+if each PASS had filled, so combined limit breaches are caught.
 
-    python3 check.py                                 # the trader/ files, writes trader/state/risk.json
-    python3 check.py --now "2026-10-19 10:15"        # pin the clock (New York time)
+    python3 check.py                                 # writes trader/state/risk.json
+    python3 check.py --now "2026-12-11 10:00"        # pin the clock (IST)
     python3 check.py --orders trader/orders.json --json
-    python3 check.py --no-write                      # check without recording the verdicts
+    python3 check.py --no-write                      # check without recording
 
-Entries and exits. An ENTRY opens or adds to a position (a buy, or a sell
-that would go short). An EXIT only reduces what you hold. Getting out must
-always be possible: an exit is checked for format, asset and short sales
-only; every other rule turns into a warning for it.
+Entries and exits. An ENTRY opens or adds to a position (a BUY, or a SELL that
+would go short). An EXIT only reduces what you already hold. Getting out must
+always be possible: exits are checked for format, asset and short sales only;
+all other rules become warnings.
 
 What blocks an order (every order):
-
-  format        missing symbol or side, both or neither of qty / notional,
-                notional on anything but a market day order (Alpaca's rule),
-                a limit order without a limit price, unknown type; a bracket
-                that is not whole shares, not day / gtc, or misses a leg
-  asset         options (OCC symbols) unless "allow_options": true; crypto
-                and anything that is not a stock or ETF
-  short         selling more than you hold, unless "allow_short": true
+  format        missing tradingsymbol or transaction_type, non-integer or <= 0
+                quantity (NSE cash equities trade in whole shares only), bad
+                exchange/product/order_type/validity, LIMIT without price, SL
+                without trigger_price & price
+  asset         NSE F&O contracts (e.g. NIFTY26DEC25000CE, RELIANCE26DECFUT)
+                unless "allow_options": true; invalid NSE symbol
+  short         selling more than held unless "allow_short": true
 
 What blocks an entry (on top):
-
-  blocked       a ticker on your "blocked" list
-  size          under min_order_usd, over max_order_usd
-  position      the stock would be over max_position_pct of the account
-  cash          the buy would dip into your cash buffer, or need margin
-  duplicate     the same symbol and side twice in this batch, or already
-                placed today (trader/state/broker.json)
-  daily limit   max_orders_per_day orders placed today
-  stop          no stop while "require_stop": true (a bracket stop_loss_stop_price
-                or the order's plan stop); a stop on the wrong side of the entry
-  loss          qty x (entry - stop) over max_loss_per_trade_usd. The entry is
-                the limit price for a limit order, else the HIGHER of the plan's
-                entry and a fresh price (under 15 minutes old), so a stale plan
-                cannot understate the risk
-  reward:risk   (target - entry) / (entry - stop) under min_reward_risk
-  daily loss    the max losses at the stops of today's entries plus this one
-                over max_daily_loss_usd (win or lose, each counts in full)
+  blocked       symbol on your "blocked" list
+  size          under min_order_inr or over max_order_inr
+  position      position would exceed max_position_pct of the account
+  cash          buy would dip into cash_buffer_pct or need margin
+  duplicate     same symbol + side twice in batch or already placed today
+  daily limit   max_orders_per_day orders already placed today
+  stop          no stop while "require_stop": true (stop_loss.trigger_price or
+                plan.stop); stop on the wrong side of entry
+  loss          qty x (entry - stop) over max_loss_per_trade_inr (measured from
+                LIMIT price, else higher of plan entry and fresh <15m price)
+  reward:risk   gross (target - entry) / (entry - stop) under min_reward_risk
+  daily loss    sum of today's entry max losses + this one over max_daily_loss_inr
   trades        max_trades_per_day entries already placed today
-  window        before no_entries_before or after no_entries_after (New York
-                time), or the market is closed (weekend, NYSE holiday, outside
-                9:30 to the close; on a 1:00 p.m. early close the window ends
-                3 hours earlier too)
-  pdt           only with "pdt_guard": true: 3 day trades already in the last
-                5 business days (a 4th would trip the old pattern-day-trader rule)
+  window        before no_entries_before (09:30) or after no_entries_after
+                (15:00) IST, or NSE closed (weekend, NSE holiday, outside
+                09:15-15:30 IST)
+
+Warnings include: Indian MIS/CNC charges dragging net R:R under min_reward_risk
+or net max loss over max_loss_per_trade_inr, entries near flat_by (15:15 IST /
+broker ~15:20 MIS square-off), closing VWAP window (15:00-15:30), live account
+mode, and NSE MIS non-OCO SL/target reminder.
 
 Exit code 0 when every order passes, 1 when any order is blocked.
-The verdicts go to trader/state/risk.json with a fingerprint of each order,
-so trader-broker only shows an order as ready if THIS exact order passed today.
 """
 
 import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import sys
 
 DEFAULTS = {
-    "budget": None, "cash_buffer_pct": 10, "max_position_pct": 75, "max_order_usd": 4000,
-    "min_order_usd": 5, "max_loss_per_trade_usd": 50, "max_daily_loss_usd": 150, "max_trades_per_day": 3,
-    "max_orders_per_day": 10, "min_reward_risk": 1.0, "require_stop": True,
-    "no_entries_before": "09:45", "no_entries_after": "15:30", "flat_by": "15:55",
-    "paper": True, "blocked": [], "allow_options": False, "allow_margin": False, "allow_short": False,
-    "pdt_guard": False,
+    "budget": None,
+    "cash_buffer_pct": 10,
+    "max_position_pct": 75,
+    "max_order_inr": 75000,
+    "min_order_inr": 500,
+    "max_loss_per_trade_inr": 1000,
+    "max_daily_loss_inr": 3000,
+    "max_trades_per_day": 3,
+    "max_orders_per_day": 10,
+    "min_reward_risk": 1.0,
+    "require_stop": True,
+    "no_entries_before": "09:30",
+    "no_entries_after": "15:00",
+    "flat_by": "15:15",
+    "exchange": "NSE",
+    "product": "MIS",
+    "fractional": False,
+    "broker": "kite",
+    "paper": True,
+    "blocked": [],
+    "allow_options": False,
+    "allow_margin": False,
+    "allow_short": False,
 }
-ALPACA_FIELDS = ("symbol", "side", "qty", "notional", "type", "time_in_force", "limit_price",
-                 "stop_price", "trail_price", "trail_percent", "extended_hours", "client_order_id",
-                 "order_class", "take_profit_limit_price", "stop_loss_stop_price",
-                 "stop_loss_limit_price", "advanced_instructions")
-PRICE_FIELDS = ("qty", "notional", "limit_price", "stop_price", "take_profit_limit_price",
-                "stop_loss_stop_price", "stop_loss_limit_price")
-TYPES = {"market", "limit", "stop", "stop_limit", "trailing_stop"}
-TIFS = {"day", "gtc", "opg", "cls", "ioc", "fok"}
-OCC = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
-TICKER = re.compile(r"^[A-Z]{1,5}([.\-][A-Z]{1,2})?$")
-HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
-CENT = 0.005
-FRESH_MINUTES = 15
-REF_WORDS = {"plan": "the plan's entry", "price": "the latest price", "limit": "the limit price",
-             "stop price": "the stop price", "stale price": "an old price"}
 
-NYSE_HOLIDAYS = {
-    "2026-01-01": "New Year's Day",
-    "2026-01-19": "Martin Luther King, Jr. Day",
-    "2026-02-16": "Washington's Birthday",
-    "2026-04-03": "Good Friday",
-    "2026-05-25": "Memorial Day",
-    "2026-06-19": "Juneteenth National Independence Day",
-    "2026-07-03": "Independence Day (observed)",
-    "2026-09-07": "Labor Day",
-    "2026-11-26": "Thanksgiving Day",
-    "2026-12-25": "Christmas Day",
-    "2027-01-01": "New Year's Day",
-    "2027-01-18": "Martin Luther King, Jr. Day",
-    "2027-02-15": "Washington's Birthday",
-    "2027-03-26": "Good Friday",
-    "2027-05-31": "Memorial Day",
-    "2027-06-18": "Juneteenth National Independence Day (observed)",
-    "2027-07-05": "Independence Day (observed)",
-    "2027-09-06": "Labor Day",
-    "2027-11-25": "Thanksgiving Day",
-    "2027-12-24": "Christmas Day (observed)",
+KITE_FIELDS = (
+    "variety", "exchange", "tradingsymbol", "transaction_type", "quantity",
+    "product", "order_type", "validity", "price", "trigger_price",
+    "disclosed_quantity", "tag",
+)
+EXCHANGES = {"NSE", "BSE"}
+PRODUCTS = {"MIS", "CNC", "NRML"}
+ORDER_TYPES = {"MARKET", "LIMIT", "SL", "SL-M"}
+VALIDITIES = {"DAY", "IOC", "TTL"}
+VARIETIES = {"regular", "amo", "iceberg", "auction"}
+
+NSE_FNO_RE = re.compile(r"^[A-Z0-9&-]{2,15}\d{2}(?:[A-Z]{3}|\d{3,4})\d*(?:CE|PE|FUT)$")
+NSE_SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9&-]{0,19}$")
+HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+PAISA_EPS = 0.005
+FRESH_MINUTES = 15
+IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
+
+REF_WORDS = {
+    "plan": "the plan's entry",
+    "price": "the latest price",
+    "limit": "the limit price",
+    "trigger": "the trigger price",
+    "stale price": "an old price",
 }
-NYSE_EARLY_CLOSE = {  # 1:00 p.m. ET
-    "2026-11-27": "day after Thanksgiving",
-    "2026-12-24": "Christmas Eve",
-    "2027-11-26": "day after Thanksgiving",
+
+NSE_HOLIDAYS = {
+    "2026-01-26": "Republic Day",
+    "2026-03-03": "Holi",
+    "2026-03-26": "Shri Ram Navami",
+    "2026-03-31": "Shri Mahavir Jayanti",
+    "2026-04-03": "Good Friday",
+    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2026-05-01": "Maharashtra Day",
+    "2026-05-28": "Bakri Id",
+    "2026-06-26": "Muharram",
+    "2026-09-14": "Ganesh Chaturthi",
+    "2026-10-02": "Mahatma Gandhi Jayanti",
+    "2026-10-20": "Dussehra",
+    "2026-11-10": "Diwali Balipratipada",
+    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
+    "2026-12-25": "Christmas",
+    "2027-01-26": "Republic Day",
+    "2027-03-10": "Id-Ul-Fitr (provisional)",
+    "2027-03-22": "Holi",
+    "2027-03-26": "Good Friday",
+    "2027-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2027-04-15": "Shri Ram Navami (provisional)",
+    "2027-04-19": "Shri Mahavir Jayanti (provisional)",
+    "2027-05-17": "Bakri Id (provisional)",
+    "2027-06-15": "Muharram (provisional)",
+    "2027-09-03": "Ganesh Chaturthi (provisional)",
+    "2027-10-11": "Dussehra (provisional)",
+    "2027-10-29": "Diwali Laxmi Pujan (Muhurat session only)",
+    "2027-11-15": "Prakash Gurpurb Sri Guru Nanak Dev (provisional)",
 }
 CALENDAR_YEARS = (2026, 2027)
-OPEN = datetime.time(9, 30)
-CLOSE = datetime.time(16, 0)
-EARLY = datetime.time(13, 0)
+OPEN = datetime.time(9, 15)
+CLOSE = datetime.time(15, 30)
+VWAP_START = datetime.time(15, 0)
 
 
 class RiskError(Exception):
     pass
 
 
-# ---------------------------------------------------------------- time (New York, no tz files)
+# ---------------------------------------------------------------- time (IST, UTC+05:30)
 
-def _nth_sunday(year, month, n):
-    d = datetime.date(year, month, 1)
-    d += datetime.timedelta(days=(6 - d.weekday()) % 7)
-    return d + datetime.timedelta(weeks=n - 1)
+def to_ist(utc):
+    return utc.replace(tzinfo=None) + IST_OFFSET
 
 
-def eastern_offset(utc):
-    """Hours from UTC for New York: -4 in daylight time, -5 otherwise.
-    DST runs from 2:00 a.m. on the second Sunday of March to 2:00 a.m. on the
-    first Sunday of November (US rule since 2007)."""
-    y = utc.year
-    start = datetime.datetime.combine(_nth_sunday(y, 3, 2), datetime.time(7, 0))   # 2:00 EST
-    end = datetime.datetime.combine(_nth_sunday(y, 11, 1), datetime.time(6, 0))    # 2:00 EDT
-    naive = utc.replace(tzinfo=None)
-    return -4 if start <= naive < end else -5
-
-
-def to_eastern(utc):
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=eastern_offset(utc))
-
-
-def eastern_to_utc(local):
-    for off in (-4, -5):
-        utc = local - datetime.timedelta(hours=off)
-        if eastern_offset(utc) == off:
-            return utc
-    return local + datetime.timedelta(hours=5)
+def ist_to_utc(local):
+    return local.replace(tzinfo=None) - IST_OFFSET
 
 
 def parse_now(text):
-    """ISO time -> naive UTC. A time without an offset is taken as New York time."""
+    """ISO time -> naive UTC. A time without an offset is taken as IST."""
     if not text:
         return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0, tzinfo=None)
-    t = text.strip().replace("Z", "+00:00")
+    t = text.strip()
+    if t.upper().endswith(" IST"):
+        t = t[:-4].strip()
+    t = t.replace("Z", "+00:00")
     try:
         dt = datetime.datetime.fromisoformat(t)
     except ValueError:
-        raise RiskError("--now wants a time like \"2026-10-19 10:15\" (New York) or ...Z (UTC)")
+        raise RiskError('--now wants an IST time like "2026-12-11 10:00" or ...Z (UTC)')
     if dt.tzinfo is None:
-        return eastern_to_utc(dt)
+        return ist_to_utc(dt)
     return (dt - dt.utcoffset()).replace(tzinfo=None)
 
 
@@ -186,75 +193,62 @@ def parse_utc(text):
 
 
 def trading_day(d):
-    """(is_trading_day, reason). Weekends and the NYSE holiday list."""
     if d.weekday() >= 5:
         return False, "weekend"
-    name = NYSE_HOLIDAYS.get(d.isoformat())
+    name = NSE_HOLIDAYS.get(d.isoformat())
     if name:
-        return False, "NYSE holiday: " + name
+        return False, "NSE holiday: " + name
     return True, ""
 
 
 def hhmm(value, key):
-    """"09:45" -> time(9, 45); None or "" -> None (that bound is off)."""
     if value in (None, "", False):
         return None
     m = HHMM.match(str(value).strip())
     if not m:
-        raise RiskError("%s must be a New York time like \"09:45\", got %r" % (key, value))
+        raise RiskError('%s must be an IST time like "09:30", got %r' % (key, value))
     return datetime.time(int(m.group(1)), int(m.group(2)))
 
 
-def _shift(t, hours):
-    dt = datetime.datetime.combine(datetime.date(2000, 1, 1), t) - datetime.timedelta(hours=hours)
-    return dt.time()
-
-
-def window_check(now_et, c):
-    """Reasons an entry cannot be placed now (New York time). Empty when the window is off."""
+def window_check(now_ist, c):
     before = hhmm(c.get("no_entries_before"), "no_entries_before")
     after = hhmm(c.get("no_entries_after"), "no_entries_after")
     if before is None and after is None:
         return [], []
     warns = []
-    d, t = now_et.date(), now_et.time().replace(second=0, microsecond=0)
+    d = now_ist.date()
+    t = now_ist.time().replace(second=0, microsecond=0)
     if d.year not in CALENDAR_YEARS:
-        warns.append("the holiday list covers %s only: check nyse.com for %s"
+        warns.append("the NSE holiday list covers %s only: check nseindia.com for %s"
                      % (" and ".join(map(str, CALENDAR_YEARS)), d.isoformat()))
     ok, why = trading_day(d)
-    stamp = now_et.strftime("%a %Y-%m-%d %H:%M")
+    stamp = now_ist.strftime("%a %Y-%m-%d %H:%M")
     if not ok:
-        return ["window: the market is closed today (%s, %s New York)" % (why, stamp)], warns
-    close = EARLY if d.isoformat() in NYSE_EARLY_CLOSE else CLOSE
-    if t < OPEN or now_et.time() >= close:
-        return ["window: the market is closed (%s New York; the session is %s to %s)"
-                % (stamp, OPEN.strftime("%H:%M"), close.strftime("%H:%M"))], warns
-    if close == EARLY and after is not None:
-        after = _shift(after, 3)
-        warns.append("early close at 1:00 p.m. today (%s): no new entries after %s"
-                     % (NYSE_EARLY_CLOSE[d.isoformat()], after.strftime("%H:%M")))
+        return ["window: NSE is closed today (%s, %s IST)" % (why, stamp)], warns
+    if t < OPEN or now_ist.time() >= CLOSE:
+        return ["window: NSE is closed (%s IST; regular session is %s to %s)"
+                % (stamp, OPEN.strftime("%H:%M"), CLOSE.strftime("%H:%M"))], warns
     if before is not None and t < before:
-        return ["window: no new entries before %s New York (it is %s)" % (before.strftime("%H:%M"),
-                                                                          t.strftime("%H:%M"))], warns
+        return ["window: no new entries before %s IST (it is %s)" % (before.strftime("%H:%M"),
+                                                                     t.strftime("%H:%M"))], warns
     if after is not None and t > after:
-        return ["window: no new entries after %s New York (it is %s)" % (after.strftime("%H:%M"),
-                                                                         t.strftime("%H:%M"))], warns
+        return ["window: no new entries after %s IST (it is %s)" % (after.strftime("%H:%M"),
+                                                                    t.strftime("%H:%M"))], warns
+    if t >= VWAP_START:
+        warns.append("15:00-15:30 IST is NSE's closing VWAP window and near ~15:20 broker MIS auto-square-off")
     return [], warns
 
 
-def business_days(today, n=5):
-    """The last n NYSE trading days up to and including today, newest first."""
-    out, d = [], today
-    for _ in range(40):
-        if trading_day(d)[0]:
-            out.append(d.isoformat())
-            if len(out) == n:
-                break
-        d -= datetime.timedelta(days=1)
-    return out
+# ---------------------------------------------------------------- helpers & Indian charges
 
+def normalize_symbol(sym):
+    s = (sym or "").strip().upper()
+    if s.startswith("NSE:"):
+        s = s[4:]
+    if s.endswith(".NS") or s.endswith(".BO"):
+        s = s[:-3]
+    return s
 
-# ---------------------------------------------------------------- files and helpers
 
 def read_json(path, what, required=True):
     if not path or not os.path.exists(path):
@@ -269,8 +263,12 @@ def read_json(path, what, required=True):
 
 
 def fingerprint(order):
-    """Same function in trader-broker/ticket.py: the exact order that was checked."""
-    core = {k: order[k] for k in ALPACA_FIELDS if k in order and order[k] is not None}
+    """Exact fingerprint shared with trader-broker/ticket.py."""
+    core = {k: order[k] for k in KITE_FIELDS if k in order and order[k] is not None}
+    for extra in ("stop_loss", "take_profit"):
+        if isinstance(order.get(extra), dict):
+            core[extra] = {k: order[extra][k] for k in KITE_FIELDS
+                           if k in order[extra] and order[extra][k] is not None}
     blob = json.dumps(core, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
@@ -282,38 +280,58 @@ def _f(x):
         return None
 
 
+def _paise(x):
+    return math.floor(float(x) * 100 + 0.5 + 1e-9) / 100.0
+
+
 def money(x):
-    return "$" + "{:,.2f}".format(float(x)).replace(".00", "")
-
-
-def _cent(x):
-    """A price to the cent, half up (366.475 -> 366.48)."""
-    return int(float(x) * 100 + 0.5 + 1e-9) / 100.0
+    s = "{:,.2f}".format(float(x))
+    return "\u20b9" + (s[:-3] if s.endswith(".00") else s)
 
 
 def _p(x):
     return "%.2f" % float(x)
 
 
+def indian_charges(buy_price, sell_price, qty, product="MIS"):
+    """Exact 2026 NSE round-trip charges in INR."""
+    prod = str(product or "MIS").upper()
+    q = int(round(qty))
+    buy_val = _paise(buy_price * q)
+    sell_val = _paise(sell_price * q)
+    turnover = _paise(buy_val + sell_val)
+    if prod == "CNC":
+        brokerage = 0.0
+        stt = _paise(0.001 * turnover)
+        stamp = _paise(0.00015 * buy_val)
+    else:
+        brokerage = _paise(min(20.0, 0.0003 * buy_val) + min(20.0, 0.0003 * sell_val))
+        stt = _paise(0.00025 * sell_val)
+        stamp = _paise(0.00003 * buy_val)
+    exchange_txn = _paise(0.0000297 * turnover)
+    sebi = _paise(0.000001 * turnover)
+    gst = _paise(0.18 * (brokerage + exchange_txn + sebi))
+    total = _paise(brokerage + stt + exchange_txn + sebi + stamp + gst)
+    return {"brokerage": brokerage, "stt": stt, "exchange_txn": exchange_txn, "sebi": sebi,
+            "stamp": stamp, "gst": gst, "total": total}
+
+
 def account(cfg, portfolio, prices):
-    """Starting account: cash and position values. No portfolio = a fresh
-    account funded with the budget."""
     warnings = []
     if portfolio is None:
         budget = _f(cfg.get("budget"))
         if not budget:
-            raise RiskError("no trader/portfolio.json and no budget in the config: "
-                            "nothing to check the orders against")
+            raise RiskError("no trader/portfolio.json and no budget in config: nothing to check against")
         return {"cash": budget, "shares": {}, "values": {}}, warnings
     cash = _f(portfolio.get("cash"))
     if cash is None:
-        raise RiskError("portfolio.json needs a \"cash\" number")
+        raise RiskError('portfolio.json needs a "cash" number')
     shares, values = {}, {}
     for p in portfolio.get("positions", []):
-        t = str(p.get("ticker") or p.get("symbol") or "").upper()
+        t = normalize_symbol(str(p.get("tradingsymbol") or p.get("ticker") or p.get("symbol") or ""))
         if not t:
             continue
-        n = _f(p.get("shares", p.get("qty")))
+        n = _f(p.get("shares", p.get("qty", p.get("quantity"))))
         if n is None:
             n = sum(_f(l.get("shares")) or 0 for l in p.get("lots", []))
         shares[t] = shares.get(t, 0) + n
@@ -322,7 +340,7 @@ def account(cfg, portfolio, prices):
         else:
             basis = sum(_f(l.get("cost")) or 0 for l in p.get("lots", []))
             values[t] = basis
-            warnings.append("no price for %s: valued at its cost basis %s" % (t, money(basis)))
+            warnings.append("no price for %s: valued at cost basis %s" % (t, money(basis)))
     return {"cash": cash, "shares": shares, "values": values}, warnings
 
 
@@ -331,15 +349,13 @@ def rec_day(rec):
 
 
 def rec_is_entry(rec):
-    """trader-broker logs the kind trader-risk gave; older records: a buy is an entry."""
     k = rec.get("kind")
     if k:
         return k == "entry"
-    return str(rec.get("side", "")).lower() == "buy"
+    return str(rec.get("side") or rec.get("transaction_type") or "").upper() == "BUY"
 
 
 def placed_today(state, today):
-    """Orders recorded as placed today by trader-broker."""
     out = []
     for rec in (state or {}).get("orders", []):
         if rec.get("status") == "placed" and rec_day(rec) == today:
@@ -347,42 +363,18 @@ def placed_today(state, today):
     return out
 
 
-def day_trades(state, today):
-    """Day trades in the last 5 business days: a (day, symbol) with both a buy
-    and a sell placed or filled that day. An entry placed today counts too: it
-    is meant to be flat by the close. Returns (count, sorted list of "day SYM")."""
-    days = set(business_days(datetime.date.fromisoformat(today)))
-    sides = {}
-    for rec in (state or {}).get("orders", []):
-        if rec.get("status") not in ("placed", "filled"):
-            continue
-        d = rec_day(rec)
-        if d not in days:
-            continue
-        key = (d, str(rec.get("symbol", "")).upper())
-        sides.setdefault(key, set()).add(str(rec.get("side", "")).lower())
-        if d == today and rec.get("status") == "placed" and rec_is_entry(rec):
-            sides[key].add("pending")
-    hits = sorted("%s %s" % k for k, s in sides.items()
-                  if ("buy" in s and "sell" in s) or (k[0] == today and "pending" in s))
-    return len(hits), hits
-
-
 # ---------------------------------------------------------------- the check
 
 def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None):
-    """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
-
-    now          naive UTC (default: the real clock); its New York date is "today"
-    price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh"""
+    """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}."""
     c = dict(DEFAULTS)
     c.update(cfg or {})
-    prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
+    prices = {normalize_symbol(str(k)): float(v) for k, v in (prices or {}).items() if _f(v)}
     now_utc = now or parse_now(None)
-    now_et = to_eastern(now_utc)
-    today = today or now_et.date().isoformat()
+    now_ist = to_ist(now_utc)
+    today = today or now_ist.date().isoformat()
     acct, top_warn = account(c, portfolio, prices)
-    blocked = {str(b).upper() for b in c.get("blocked") or []}
+    blocked = {normalize_symbol(str(b)) for b in (c.get("blocked") or [])}
     done_today = placed_today(state, today)
     count_today = len(done_today)
     entries_today = [r for r in done_today if rec_is_entry(r)]
@@ -390,18 +382,18 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     for r in entries_today:
         ml = _f(r.get("max_loss"))
         if ml is None:
-            top_warn.append("an entry placed today (%s %s) has no max loss in the log; not counted in "
-                            "the daily loss" % (r.get("side"), r.get("symbol")))
+            top_warn.append("an entry placed today (%s %s) has no max loss in the log; not counted in daily loss"
+                            % (r.get("side"), r.get("symbol")))
         else:
             loss_today += ml
-    placed_keys = {(str(r.get("symbol", "")).upper(), r.get("side")) for r in done_today}
-    win_reasons, win_warns = window_check(now_et, c)
-    pdt_n, pdt_list = day_trades(state, today) if c.get("pdt_guard") else (0, [])
+    placed_keys = {(normalize_symbol(str(r.get("symbol") or r.get("tradingsymbol") or "")),
+                    str(r.get("side") or r.get("transaction_type") or "").upper()) for r in done_today}
+    win_reasons, win_warns = window_check(now_ist, c)
     seen = set()
     results = []
     batch_entries, batch_loss = 0, 0.0
     if not c.get("paper", True):
-        top_warn.append("LIVE account (\"paper\": false): these orders use real money")
+        top_warn.append('LIVE account ("paper": false): real money on NSE. Ensure static IP for self-hosted Kite API (SEBI 2026 rule).')
     top_warn.extend(win_warns)
 
     def fresh(sym):
@@ -417,242 +409,224 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
 
     for i, o in enumerate(orders, 1):
         reasons, warns, info = [], [], []
-        later = []                       # entry-only reasons, turned into warnings for an exit
-        sym = str(o.get("symbol", "")).strip().upper()
-        side = str(o.get("side", "")).strip().lower()
-        typ = str(o.get("type", "market")).strip().lower()
-        tif = str(o.get("time_in_force", "day")).strip().lower()
-        qty, notional = o.get("qty"), o.get("notional")
+        later = []
+        sym = normalize_symbol(str(o.get("tradingsymbol") or o.get("symbol") or ""))
+        side = str(o.get("transaction_type") or o.get("side") or "").strip().upper()
+        exch = str(o.get("exchange") or "NSE").strip().upper()
+        prod = str(o.get("product") or c.get("product") or "MIS").strip().upper()
+        otype = str(o.get("order_type") or o.get("type") or "MARKET").strip().upper()
+        val = str(o.get("validity") or "DAY").strip().upper()
+        var = str(o.get("variety") or "regular").strip().lower()
+        qty_raw = o.get("quantity") if o.get("quantity") is not None else o.get("qty")
+        q = _f(qty_raw)
         plan = o.get("plan") if isinstance(o.get("plan"), dict) else {}
-        oc = str(o.get("order_class") or "").strip().lower()
-        legs = o.get("take_profit_limit_price") is not None or o.get("stop_loss_stop_price") is not None
-        bracket = oc == "bracket" or (not oc and legs)
+        sl_leg = o.get("stop_loss") if isinstance(o.get("stop_loss"), dict) else {}
+        tp_leg = o.get("take_profit") if isinstance(o.get("take_profit"), dict) else {}
         value = None
 
         # format
         if not sym:
-            reasons.append("format: no symbol")
-        if side not in ("buy", "sell"):
-            reasons.append("format: side must be buy or sell, got %r" % o.get("side"))
-        if (qty is None) == (notional is None):
-            reasons.append("format: give exactly one of qty or notional")
-        for k in PRICE_FIELDS:
-            if o.get(k) is not None:
-                v = _f(o.get(k))
-                if v is None or v <= 0:
-                    reasons.append("format: %s must be a positive number, got %r" % (k, o.get(k)))
-                elif not isinstance(o.get(k), str):
-                    warns.append("send %s as a string (\"%s\"), the way place_stock_order types it"
-                                 % (k, o.get(k)))
-        if typ not in TYPES:
-            reasons.append("format: unknown order type %r" % typ)
-        if tif not in TIFS:
-            reasons.append("format: unknown time_in_force %r" % tif)
-        if notional is not None and (typ != "market" or tif != "day"):
-            reasons.append("format: a notional (dollar) order must be a market order with time_in_force day")
-        if typ in ("limit", "stop_limit") and o.get("limit_price") is None:
-            reasons.append("format: a %s order needs a limit_price" % typ)
-        if typ in ("stop", "stop_limit") and o.get("stop_price") is None:
-            reasons.append("format: a %s order needs a stop_price" % typ)
-        if o.get("extended_hours") and not (typ == "limit" and tif in ("day", "gtc")):
-            reasons.append("format: extended hours needs a limit order with time_in_force day or gtc")
-        if o.get("stop_loss_limit_price") is not None and o.get("stop_loss_stop_price") is None:
-            reasons.append("format: stop_loss_limit_price needs a stop_loss_stop_price")
-        if bracket:
-            if notional is not None:
-                reasons.append("format: a bracket order needs a whole-share qty, not a notional amount")
-            elif _f(qty) is not None and abs(_f(qty) - round(_f(qty))) > 1e-9:
-                reasons.append("format: a bracket order takes whole shares only, got qty %r" % qty)
-            if tif not in ("day", "gtc"):
-                reasons.append("format: a bracket order needs time_in_force day or gtc, got %r" % tif)
-            if o.get("take_profit_limit_price") is None or o.get("stop_loss_stop_price") is None:
-                reasons.append("format: a bracket order needs both take_profit_limit_price and "
-                               "stop_loss_stop_price")
-        elif oc or o.get("advanced_instructions"):
-            warns.append("advanced order (%s): check every leg before you say yes"
-                         % (oc or "advanced_instructions"))
+            reasons.append("format: no tradingsymbol")
+        if side not in ("BUY", "SELL"):
+            reasons.append("format: transaction_type must be BUY or SELL, got %r" % side)
+        if q is None or q <= 0:
+            reasons.append("format: quantity must be a positive integer, got %r" % qty_raw)
+        elif abs(q - round(q)) > 1e-9:
+            reasons.append("format: NSE cash equities trade in whole shares only, got quantity %r" % qty_raw)
+        if exch not in EXCHANGES:
+            reasons.append("format: exchange must be NSE or BSE, got %r" % exch)
+        if prod not in PRODUCTS:
+            reasons.append("format: product must be MIS, CNC or NRML, got %r" % prod)
+        elif prod == "NRML" and not c.get("allow_options"):
+            reasons.append("format: NRML is for F&O derivatives; use MIS or CNC for NSE cash equities")
+        if otype not in ORDER_TYPES:
+            reasons.append("format: unknown order_type %r" % otype)
+        if val not in VALIDITIES:
+            reasons.append("format: unknown validity %r" % val)
+        if var not in VARIETIES:
+            reasons.append("format: unknown variety %r" % var)
+        if otype in ("LIMIT", "SL") and (_f(o.get("price")) is None or _f(o.get("price")) <= 0):
+            reasons.append("format: a %s order needs a positive price" % otype)
+        if otype in ("SL", "SL-M") and (_f(o.get("trigger_price")) is None or _f(o.get("trigger_price")) <= 0):
+            reasons.append("format: a %s order needs a positive trigger_price" % otype)
 
-        # asset
-        if sym and OCC.match(sym.replace(" ", "")):
+        # asset: block NSE F&O contracts unless allow_options is true
+        if sym and NSE_FNO_RE.match(sym):
             if not c.get("allow_options"):
-                reasons.append("asset: %s is an option contract; options are off "
-                               "(\"allow_options\": false)" % sym)
+                reasons.append('asset: %s is an NSE F&O contract; derivatives are off ("allow_options": false)' % sym)
             else:
-                warns.append("option order: options can lose 100%% of what you pay")
-        elif sym and ("/" in sym or not TICKER.match(sym)):
-            reasons.append("asset: %s does not look like a US stock or ETF ticker; "
-                           "this pack trades stocks and ETFs only" % sym)
+                warns.append("NSE F&O derivative order: ~91%% of individual F&O traders lose money (SEBI study)")
+        elif sym and not NSE_SYMBOL_RE.match(sym):
+            reasons.append("asset: %s does not look like an NSE equity symbol" % sym)
 
-        # the reference price: what one share costs to get in
+        # reference price
         plan_entry = _f(plan.get("entry"))
         live = fresh(sym)
         ref, ref_from = None, None
-        if typ in ("limit", "stop_limit"):
-            ref, ref_from = _f(o.get("limit_price")), "limit"
-        elif typ == "stop":
-            ref, ref_from = _f(o.get("stop_price")), "stop price"
+        if otype in ("LIMIT", "SL"):
+            ref, ref_from = _f(o.get("price")), "limit"
+        elif otype == "SL-M":
+            ref, ref_from = _f(o.get("trigger_price")), "trigger"
         if ref is None:
             cands = [(p, w) for p, w in ((plan_entry, "plan"), (live, "price")) if p]
             if cands:
                 ref, ref_from = max(cands, key=lambda x: x[0])
-                ref = _cent(ref)
-                if live and ref_from == "price" and plan_entry and live > plan_entry + CENT:
-                    info.append("%s last %s is above the plan's entry %s: the risk is measured from %s"
-                                % (sym, _p(ref), _p(plan_entry), _p(ref)))
+                ref = _paise(ref)
+                if live and ref_from == "price" and plan_entry and live > plan_entry + PAISA_EPS:
+                    info.append("%s last %s is above plan entry %s: risk measured from %s"
+                                % (sym, money(ref), money(plan_entry), money(ref)))
             elif sym in prices:
                 ref, ref_from = prices[sym], "stale price"
-        if plan_entry and live is None and sym in prices and price_times is not None and typ == "market":
+        if plan_entry and live is None and sym in prices and price_times is not None and otype == "MARKET":
             warns.append("the %s price in trader/prices.json is older than %d minutes: not used"
                          % (sym, FRESH_MINUTES))
-        q = _f(qty)
-        if notional is not None and _f(notional):
-            value = _f(notional)
-        elif q:
-            if ref:
-                value = q * ref
+        if q and ref:
+            value = round(q * ref, 2)
 
-        # entry or exit
+        # entry vs exit
         held = acct["shares"].get(sym, 0.0)
         held_value = acct["values"].get(sym, 0.0)
         exiting = False
-        if side == "sell" and held > 1e-9:
-            if q is not None:
-                exiting = q <= held + 1e-9
-            elif value is not None:
-                exiting = value <= held_value + CENT
-        elif side == "buy" and held < -1e-9 and q is not None:
+        if side == "SELL" and held > 1e-9 and q is not None:
+            exiting = q <= held + 1e-9
+        elif side == "BUY" and held < -1e-9 and q is not None:
             exiting = q <= -held + 1e-9
         kind = "exit" if exiting else "entry"
         if kind == "entry" and value is None and q:
-            later.append("price: no price for %s to size a %s-share order; add it to "
-                         "trader/prices.json (trader-alerts: alerts.py quote %s --write)" % (sym, qty, sym))
+            later.append("price: no price for %s to size %s shares; run trader-alerts: alerts.py quote %s --write"
+                         % (sym, _num(q), sym))
 
-        # blocked list and size
+        # blocked & size
         if sym in blocked:
             later.append("blocked: %s is on your blocked list" % sym)
         if value is not None:
-            if value < float(c.get("min_order_usd") or 0) - CENT:
-                later.append("size: %s is under your %s minimum order"
-                             % (money(value), money(c["min_order_usd"])))
-            if c.get("max_order_usd") and value > float(c["max_order_usd"]) + CENT:
-                later.append("size: %s is over your %s max order"
-                             % (money(value), money(c["max_order_usd"])))
+            if value < float(c.get("min_order_inr") or 0) - PAISA_EPS:
+                later.append("size: %s is under your %s minimum order" % (money(value), money(c["min_order_inr"])))
+            if c.get("max_order_inr") and value > float(c["max_order_inr"]) + PAISA_EPS:
+                later.append("size: %s is over your %s max order" % (money(value), money(c["max_order_inr"])))
 
-        # account effects, simulated in order
+        # account cash & position cap
         cash = acct["cash"]
         total = cash + sum(acct["values"].values())
-        buffer_usd = total * float(c.get("cash_buffer_pct") or 0) / 100.0
-        if value is not None and side == "buy" and kind == "entry":
+        buffer_inr = total * float(c.get("cash_buffer_pct") or 0) / 100.0
+        if value is not None and side == "BUY" and kind == "entry":
             after_cash = cash - value
-            if after_cash < -CENT and not c.get("allow_margin"):
-                later.append("cash: needs %s but only %s cash; that would be margin (borrowed money)"
+            if after_cash < -PAISA_EPS and not c.get("allow_margin"):
+                later.append("cash: needs %s but only %s cash; margin/MIS leverage is off"
                              % (money(value), money(cash)))
-            elif after_cash < buffer_usd - CENT:
+            elif after_cash < buffer_inr - PAISA_EPS:
                 later.append("cash: leaves %s cash, under your %s%% buffer of %s"
-                             % (money(max(after_cash, 0)), _pct(c["cash_buffer_pct"]), money(buffer_usd)))
+                             % (money(max(after_cash, 0)), _pct(c["cash_buffer_pct"]), money(buffer_inr)))
             pos_after = held_value + value
             limit = total * float(c.get("max_position_pct") or 100) / 100.0
-            if total > 0 and pos_after > limit + CENT:
+            if total > 0 and pos_after > limit + PAISA_EPS:
                 later.append("position: %s would be %s, %.1f%% of the %s account, over your %s%% cap"
                              % (sym, money(pos_after), 100.0 * pos_after / total, money(total),
                                 _pct(c["max_position_pct"])))
-        if side == "sell" and sym and kind == "entry":
-            if q is not None:
-                over = q > held + 1e-9
-            elif value is not None:
-                over = value > held_value + CENT
-            else:
-                over = held <= 0
+        if side == "SELL" and sym and kind == "entry":
+            over = (q > held + 1e-9) if q is not None else (held <= 0)
             if over and not c.get("allow_short"):
-                reasons.append("short: selling more %s than you hold (%s shares); short selling is off. "
+                reasons.append("short: selling more %s than held (%s shares); short selling is off. "
                                "If you bought it, record the fill first (ticket.py fill)" % (sym, _num(held)))
 
-        # day-trade checks: stop, loss, reward:risk, daily loss, trades, window, pdt
-        max_loss = risk_ps = rr = stop = target = None
-        if kind == "entry" and side in ("buy", "sell"):
-            long = side == "buy"
-            leg_stop, plan_stop = _f(o.get("stop_loss_stop_price")), _f(plan.get("stop"))
+        # day-trade checks: stop, loss, R:R, charges impact, daily loss, trades, window
+        max_loss = net_max_loss = risk_ps = rr = net_rr = stop = target = None
+        if kind == "entry" and side in ("BUY", "SELL"):
+            long = side == "BUY"
+            leg_stop = _f(sl_leg.get("trigger_price"))
+            plan_stop = _f(plan.get("stop"))
             stop = leg_stop if leg_stop else plan_stop
-            target = _f(o.get("take_profit_limit_price")) or _f(plan.get("target"))
-            if leg_stop and plan_stop and abs(leg_stop - plan_stop) > CENT:
-                warns.append("the bracket stop %s differs from the plan's stop %s: the bracket's is the one "
-                             "the broker uses" % (_p(leg_stop), _p(plan_stop)))
+            target = _f(tp_leg.get("price")) or _f(plan.get("target"))
+            if leg_stop and plan_stop and abs(leg_stop - plan_stop) > PAISA_EPS:
+                warns.append("SL leg trigger %s differs from plan stop %s: SL leg is what protects the trade"
+                             % (money(leg_stop), money(plan_stop)))
             if stop and not leg_stop:
-                warns.append("the stop %s is in the plan only, not at the broker: set a stop alert "
-                             "(trader-alerts: alerts.py add --from-plan)" % _p(stop))
+                warns.append("stop %s is in the plan only: place an SL order after entry and set alerts"
+                             % money(stop))
+            if prod == "MIS" and leg_stop and _f(tp_leg.get("price")):
+                warns.append("NSE MIS SL and Target are separate orders (NOT OCO): cancel the opposite leg "
+                             "immediately when one fills to avoid opening an unintended short")
             if not stop:
                 if c.get("require_stop", True):
-                    later.append("stop: no stop. Every entry needs one (\"require_stop\": true): a bracket "
-                                 "stop_loss_stop_price, from trader-exit and trader-budget")
+                    later.append('stop: no stop. Every entry needs one ("require_stop": true), from trader-exit '
+                                 'and trader-budget')
                 else:
-                    warns.append("no stop: the max loss is not capped, so it is not counted in the daily loss")
+                    warns.append("no stop: max loss is uncapped")
             elif ref:
-                if (long and stop >= ref - CENT) or (not long and stop <= ref + CENT):
-                    later.append("stop: the stop %s must be %s the entry %s for a %s"
-                                 % (_p(stop), "below" if long else "above", _p(ref), side))
+                if (long and stop >= ref - PAISA_EPS) or (not long and stop <= ref + PAISA_EPS):
+                    later.append("stop: stop %s must be %s entry %s for a %s"
+                                 % (money(stop), "below" if long else "above", money(ref), side))
                 else:
-                    risk_c = int(round(abs(ref - stop) * 100))
-                    risk_ps = risk_c / 100.0
-                    shares = q if q is not None else ((value or 0) / ref)
+                    risk_p = int(round(abs(ref - stop) * 100))
+                    risk_ps = risk_p / 100.0
+                    shares = q if q is not None else 0
                     max_loss = round(shares * risk_ps, 2)
-                    cap = _f(c.get("max_loss_per_trade_usd"))
-                    if cap and max_loss > cap + CENT:
-                        later.append("loss: %s shares x %s risk a share = %s at the stop, over your %s max loss "
-                                     "per trade" % (_num(shares), _p(risk_ps), money(max_loss), money(cap)))
+                    ch_stop = indian_charges(ref, stop, shares, prod) if shares > 0 else {"total": 0.0}
+                    net_max_loss = round(max_loss + ch_stop["total"], 2)
+                    cap = _f(c.get("max_loss_per_trade_inr"))
+                    if cap and max_loss > cap + PAISA_EPS:
+                        later.append("loss: %s shares x %s risk/share = %s at stop, over your %s max loss per trade"
+                                     % (_num(shares), money(risk_ps), money(max_loss), money(cap)))
+                    elif cap and net_max_loss > cap + PAISA_EPS:
+                        warns.append("net max loss incl. Indian %s charges (%s) is %s, slightly above your %s cap"
+                                     % (prod, money(ch_stop["total"]), money(net_max_loss), money(cap)))
                     min_rr = _f(c.get("min_reward_risk"))
                     if target:
-                        if (long and target <= ref + CENT) or (not long and target >= ref - CENT):
-                            later.append("target: the target %s must be %s the entry %s"
-                                         % (_p(target), "above" if long else "below", _p(ref)))
+                        if (long and target <= ref + PAISA_EPS) or (not long and target >= ref - PAISA_EPS):
+                            later.append("target: target %s must be %s entry %s"
+                                         % (money(target), "above" if long else "below", money(ref)))
                         else:
-                            rr = round(int(round(abs(target - ref) * 100)) / float(risk_c), 2)
+                            rr = round(int(round(abs(target - ref) * 100)) / float(risk_p), 2)
+                            ch_tgt = indian_charges(ref, target, shares, prod) if shares > 0 else {"total": 0.0}
+                            gross_gain = round(shares * abs(target - ref), 2)
+                            net_gain = round(gross_gain - ch_tgt["total"], 2)
+                            net_rr = round(net_gain / net_max_loss, 2) if net_max_loss > 0 else 0.0
                             if min_rr and rr < min_rr - 1e-9:
-                                later.append("reward:risk: %.2f (target %s, entry %s, stop %s) is under your "
-                                             "minimum %s" % (rr, _p(target), _p(ref), _p(stop), _num(min_rr)))
+                                later.append("reward:risk: %.2f (target %s, entry %s, stop %s) is under your minimum %s"
+                                             % (rr, money(target), money(ref), money(stop), _num(min_rr)))
+                            elif min_rr and net_rr < min_rr - 1e-9:
+                                warns.append("Indian %s charges (%s) pull net R:R down from %.2f to %.2f (under %s)"
+                                             % (prod, money(ch_tgt["total"]), rr, net_rr, _num(min_rr)))
                     elif min_rr:
-                        later.append("reward:risk: no target to measure it against (min_reward_risk %s)"
-                                     % _num(min_rr))
-            daily = _f(c.get("max_daily_loss_usd"))
+                        later.append("reward:risk: no target to measure against (min_reward_risk %s)" % _num(min_rr))
+            daily = _f(c.get("max_daily_loss_inr"))
             if daily and max_loss is not None:
                 used = loss_today + batch_loss
-                if used + max_loss > daily + CENT:
-                    later.append("daily loss: %s already at risk today plus %s for this one = %s, over your %s "
-                                 "daily loss limit" % (money(used), money(max_loss), money(used + max_loss),
-                                                       money(daily)))
+                if used + max_loss > daily + PAISA_EPS:
+                    later.append("daily loss: %s already at risk today plus %s = %s, over your %s daily loss limit"
+                                 % (money(used), money(max_loss), money(used + max_loss), money(daily)))
             cap_t = int(c.get("max_trades_per_day") or 0)
             if cap_t and len(entries_today) + batch_entries >= cap_t:
-                later.append("trades: %d entries placed today plus %d passed earlier in this batch, your limit "
-                             "is %d a day" % (len(entries_today), batch_entries, cap_t))
+                later.append("trades: %d entries placed today plus %d passed in batch; limit is %d/day"
+                             % (len(entries_today), batch_entries, cap_t))
             later.extend(win_reasons)
-            if c.get("pdt_guard") and pdt_n >= 3:
-                later.append("pdt: %d day trades in the last 5 business days (%s); a 4th trips the "
-                             "pattern-day-trader rule your broker applies (\"pdt_guard\": true)"
-                             % (pdt_n, ", ".join(pdt_list)))
             if stop and ref and risk_ps:
-                info.append("entry %s (%s), stop %s, target %s: risk %s a share"
-                            % (_p(ref), REF_WORDS.get(ref_from, ref_from), _p(stop),
-                               _p(target) if target else "none", _p(risk_ps)))
-                info.append("max loss %s%s, reward:risk %s%s"
-                            % (money(max_loss), (" (limit %s)" % money(c["max_loss_per_trade_usd"]))
-                               if _f(c.get("max_loss_per_trade_usd")) else "",
+                info.append("entry %s (%s), stop %s, target %s: risk %s/share"
+                            % (money(ref), REF_WORDS.get(ref_from, ref_from), money(stop),
+                               money(target) if target else "none", money(risk_ps)))
+                info.append("max loss %s gross / %s net%s, R:R %s gross / %s net%s"
+                            % (money(max_loss), money(net_max_loss),
+                               (" (limit %s)" % money(c["max_loss_per_trade_inr"]))
+                               if _f(c.get("max_loss_per_trade_inr")) else "",
                                ("%.2f" % rr) if rr is not None else "n/a",
+                               ("%.2f" % net_rr) if net_rr is not None else "n/a",
                                (" (min %s)" % _num(c["min_reward_risk"])) if _f(c.get("min_reward_risk")) else ""))
             if daily or cap_t:
                 info.append("today before this: %d of %s trades, %s of %s daily loss"
                             % (len(entries_today) + batch_entries, cap_t or "unlimited",
                                money(loss_today + batch_loss), money(daily) if daily else "no limit on"))
 
-        # duplicates and the daily order limit
+        # duplicates & daily order limit
         key = (sym, side)
         if key in seen:
             later.append("duplicate: a second %s %s in this batch" % (side, sym))
         if key in placed_keys:
-            later.append("duplicate: a %s %s was already placed today" % (side, sym))
+            later.append("duplicate: %s %s was already placed today" % (side, sym))
         passed_so_far = sum(1 for r in results if r["verdict"] == "PASS")
         cap_n = int(c.get("max_orders_per_day") or 0)
         if cap_n and count_today + passed_so_far >= cap_n:
-            later.append("daily limit: %d placed today plus %d passed earlier in this batch, "
-                         "your limit is %d a day" % (count_today, passed_so_far, cap_n))
+            later.append("daily limit: %d placed today plus %d passed in batch; limit is %d/day"
+                         % (count_today, passed_so_far, cap_n))
         seen.add(key)
 
         if kind == "entry":
@@ -662,38 +636,40 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
 
         verdict = "BLOCK" if reasons else "PASS"
         if verdict == "PASS":
-            if kind == "entry" and side in ("buy", "sell"):
+            if kind == "entry" and side in ("BUY", "SELL"):
                 batch_entries += 1
                 batch_loss += max_loss or 0.0
-            if side == "buy":
+            if side == "BUY":
                 if value is not None:
                     acct["cash"] -= value
                     acct["values"][sym] = acct["values"].get(sym, 0.0) + value
                 if q is not None:
                     acct["shares"][sym] = held + q
-                elif ref and value is not None:
-                    acct["shares"][sym] = held + value / ref
-            elif side == "sell":
+            elif side == "SELL":
                 if value is not None:
                     acct["cash"] += value
                     acct["values"][sym] = max(acct["values"].get(sym, 0.0) - value, 0.0)
                 if q is not None:
                     acct["shares"][sym] = held - q
-                elif ref and value is not None:
-                    acct["shares"][sym] = held - value / ref
+
         results.append({
-            "index": i, "symbol": sym, "side": side, "kind": kind,
-            "amount": money(_f(notional) or 0) if notional is not None else ("%s shares" % qty),
-            "value_usd": round(value, 2) if value is not None else None,
+            "index": i, "exchange": exch, "symbol": sym, "side": side, "product": prod, "kind": kind,
+            "quantity": int(round(q)) if q is not None else None,
+            "amount": "%s shares" % (_num(q) if q is not None else "?"),
+            "value_inr": round(value, 2) if value is not None else None,
             "entry_ref": round(ref, 2) if ref else None, "entry_ref_from": ref_from,
-            "stop": stop, "target": target, "risk_per_share": risk_ps, "max_loss": max_loss,
-            "reward_risk": rr, "fingerprint": fingerprint(o), "verdict": verdict,
+            "stop": stop, "target": target, "risk_per_share": risk_ps,
+            "max_loss": max_loss, "net_max_loss": net_max_loss,
+            "reward_risk": rr, "net_reward_risk": net_rr,
+            "fingerprint": fingerprint(o), "verdict": verdict,
             "reasons": reasons, "warnings": warns, "info": info,
         })
 
     return {
+        "exchange": "NSE",
+        "currency": "INR",
         "date": today,
-        "now_new_york": now_et.strftime("%Y-%m-%d %H:%M"),
+        "now_ist": now_ist.strftime("%Y-%m-%d %H:%M"),
         "paper": bool(c.get("paper", True)),
         "results": results,
         "pass": sum(1 for r in results if r["verdict"] == "PASS"),
@@ -701,7 +677,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         "warnings": top_warn,
         "cash_after": round(acct["cash"], 2),
         "today": {"orders_placed": count_today, "entries_placed": len(entries_today),
-                  "loss_at_risk": round(loss_today, 2), "day_trades_5d": pdt_n if c.get("pdt_guard") else None},
+                  "loss_at_risk": round(loss_today, 2)},
     }
 
 
@@ -722,8 +698,8 @@ def report(res):
     if res["warnings"]:
         lines.append("")
     for r in res["results"]:
-        lines.append("%-5s #%d %s %s %s, %s" % (r["verdict"], r["index"], r["side"], r["symbol"], r["amount"],
-                                                r["kind"]))
+        lines.append("%-5s #%d %s %s:%s %s (%s), %s" % (
+            r["verdict"], r["index"], r["side"], r["exchange"], r["symbol"], r["amount"], r["product"], r["kind"]))
         for x in r.get("info", []):
             lines.append("          " + x)
         for x in r["reasons"]:
@@ -731,8 +707,8 @@ def report(res):
         for x in r["warnings"]:
             lines.append("        ~ " + x)
     lines.append("")
-    lines.append("%d passed, %d blocked at %s New York. Cash after the passed orders: %s (%s account)."
-                 % (res["pass"], res["block"], res["now_new_york"], money(res["cash_after"]),
+    lines.append("%d passed, %d blocked at %s IST. Cash after passed orders: %s (%s account)."
+                 % (res["pass"], res["block"], res["now_ist"], money(res["cash_after"]),
                     "paper" if res["paper"] else "LIVE"))
     if res["block"]:
         lines.append("Blocked orders do not go to the broker. Fix the order or your rules, then check again.")
@@ -743,10 +719,6 @@ def report(res):
 
 
 def load_prices(pdoc):
-    """prices.json -> ({SYM: price}, {SYM: price time as naive UTC or None}).
-
-    The price time is the quote's own time (detail.time), else when it was fetched
-    (detail.fetched), else the file's as_of."""
     if not isinstance(pdoc, dict):
         return {}, {}
     prices = pdoc.get("prices", pdoc)
@@ -758,31 +730,30 @@ def load_prices(pdoc):
     for s, p in prices.items():
         if _f(p) is None:
             continue
-        s = str(s).upper()
-        out[s] = float(p)
-        d = detail.get(s) or {}
-        times[s] = parse_utc(d.get("time")) or parse_utc(d.get("fetched")) or as_of
+        ns = normalize_symbol(str(s))
+        out[ns] = float(p)
+        d = detail.get(ns) or detail.get(s) or {}
+        times[ns] = parse_utc(d.get("time")) or parse_utc(d.get("fetched")) or as_of
     return out, times
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Check proposed orders against your limits (trader-risk).")
+    ap = argparse.ArgumentParser(description="NSE pre-trade risk check (trader-risk).")
     ap.add_argument("--orders", default="trader/orders.json")
     ap.add_argument("--config", default="trader/config.json")
-    ap.add_argument("--portfolio", default="trader/portfolio.json",
-                    help="your account; if missing, a fresh account funded with the budget")
+    ap.add_argument("--portfolio", default="trader/portfolio.json")
     ap.add_argument("--prices", default="trader/prices.json")
-    ap.add_argument("--state", default="trader/state/broker.json", help="what trader-broker placed today")
-    ap.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
-    ap.add_argument("--today", help="YYYY-MM-DD (default: today in New York)")
-    ap.add_argument("--out", default="trader/state/risk.json", help="where the verdicts are recorded")
-    ap.add_argument("--no-write", action="store_true", help="do not record the verdicts")
+    ap.add_argument("--state", default="trader/state/broker.json")
+    ap.add_argument("--now", help='pretend it is this IST time, e.g. "2026-12-11 10:00"')
+    ap.add_argument("--today", help="YYYY-MM-DD (default: today IST)")
+    ap.add_argument("--out", default="trader/state/risk.json")
+    ap.add_argument("--no-write", action="store_true")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     try:
         now = parse_now(a.now)
         if a.today and not re.match(r"^\d{4}-\d{2}-\d{2}$", a.today):
-            raise RiskError("--today wants a date like 2026-10-19")
+            raise RiskError("--today wants a date like 2026-12-11")
         doc = read_json(a.orders, "orders file (run trader-budget first)")
         orders = doc.get("orders", doc) if isinstance(doc, dict) else doc
         if not isinstance(orders, list) or not orders:

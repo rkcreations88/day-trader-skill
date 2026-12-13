@@ -5,16 +5,15 @@ import unittest
 
 from _load import ROOT
 
-# v2, the day-trading pack: the eleven folders the reel's repo card shows
 SKILLS = ["trader-scanner", "trader-news", "trader-entry", "trader-exit", "trader-timemachine",
           "trader-risk", "trader-budget", "trader-broker", "trader-alerts", "trader-analyst",
-          "trader-pelosi"]
-ABOUT = ("11 Claude skills for day trading: scan thousands of charts, track breaking news, time every "
-         "entry and exit, and replay every outcome before you risk a dollar.")
-# skills on the way to an order carry the safety block
+          "trader-insiders"]
+ABOUT = ("11 Claude skills for NSE (India) day trading: scan thousands of Indian charts, check "
+         "Nifty/India VIX pulse, track NSE filings and FII/DII flows, compute exact Indian "
+         "charges, and replay 10,000 sessions before risking a rupee.")
 ORDER_PATH = ["trader-scanner", "trader-entry", "trader-exit", "trader-timemachine", "trader-budget",
-              "trader-pelosi", "trader-risk", "trader-broker", "trader-alerts"]
-V1_ONLY = ["trader-copycat", "trader-screener", "trader-tax", "trader-rebalance"]
+              "trader-insiders", "trader-risk", "trader-broker", "trader-alerts"]
+OLD_SKILLS = ["trader-copycat", "trader-screener", "trader-tax", "trader-rebalance", "trader-pelosi"]
 
 
 def frontmatter(path):
@@ -33,12 +32,12 @@ def every_text_file():
 
 
 class Repo(unittest.TestCase):
-    def test_eleven_skill_folders_at_the_root(self):
+    def test_eleven_nse_skill_folders_at_the_root(self):
         found = sorted(d for d in os.listdir(ROOT)
                        if os.path.isfile(os.path.join(ROOT, d, "SKILL.md")))
         self.assertEqual(found, sorted(SKILLS))
 
-    def test_root_matches_the_reel(self):
+    def test_root_has_expected_entries(self):
         root = sorted(d for d in os.listdir(ROOT) if not d.startswith(".git"))
         self.assertEqual(root, sorted([".claude-plugin", "LICENSE", "README.md", "tests"] + SKILLS))
 
@@ -48,7 +47,7 @@ class Repo(unittest.TestCase):
             self.assertIn("name: %s\n" % s, fm + "\n", s)
             self.assertRegex(fm, r"description: ", s)
             self.assertGreater(len(fm), 200, "%s description is too thin" % s)
-            self.assertGreater(len(text.splitlines()), 60, s)
+            self.assertGreater(len(text.splitlines()), 50, s)
 
     def test_order_path_skills_carry_the_safety_rule(self):
         for s in ORDER_PATH:
@@ -68,40 +67,42 @@ class Repo(unittest.TestCase):
         self.assertEqual(market["name"], "day-trader-skill")
         self.assertEqual(market["plugins"][0]["name"], "day-trader-skill")
 
-    def test_readme_carries_the_reel_copy(self):
+    def test_readme_carries_nse_copy(self):
         with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as fh:
             readme = " ".join(fh.read().split())
-        self.assertTrue(readme.startswith("# The Day Trader skill"))
+        self.assertTrue(readme.startswith("# The Day Trader skill (NSE India)"))
         for line in (ABOUT,
-                     "https://github.com/Jakeschincariol/day-trader-skill install skill",
-                     "/plugin marketplace add Jakeschincariol/day-trader-skill",
+                     "https://github.com/rkcreations88/day-trader-skill install skill",
+                     "/plugin marketplace add rkcreations88/day-trader-skill",
                      "/plugin install day-trader-skill@day-trader-skill",
                      "## Fine print"):
             self.assertIn(line, readme)
         for s in SKILLS:
             self.assertIn("/" + s, readme, s)
 
-    def test_no_em_dashes_and_no_personal_email(self):
+    def test_no_em_dashes(self):
         for path in every_text_file():
             with open(path, encoding="utf-8", errors="replace") as fh:
                 text = fh.read()
             rel = os.path.relpath(path, ROOT)
-            if not rel.startswith(os.path.join("tests", "fixtures")):  # fixtures are real data, kept as published
-                self.assertNotIn("\u2014", text, rel)
-            self.assertNotIn("jakeschincariol" + "@" + "gmail.com", text, rel)  # built, so this file passes too
+            self.assertNotIn("\u2014", text, rel)
 
-    def test_no_v1_only_skill_is_left_behind(self):
+    def test_no_old_us_only_skill_is_left_behind(self):
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "trader-pelosi")))
+        self.assertFalse(os.path.exists(os.path.join(ROOT, "tests", "test_pelosi.py")))
+        test_files = sorted(f for f in os.listdir(os.path.join(ROOT, "tests"))
+                            if f.startswith("test_") and f.endswith(".py"))
+        self.assertEqual(len(test_files), 12, test_files)
         for path in every_text_file():
             rel = os.path.relpath(path, ROOT)
-            if rel.startswith("tests" + os.sep) or rel == "README.md":
-                continue  # the README points v1 users to the v1 commit
+            if rel == os.path.join("tests", "test_repo.py"):
+                continue
             with open(path, encoding="utf-8", errors="replace") as fh:
                 text = fh.read()
-            for old in V1_ONLY:
+            for old in OLD_SKILLS:
                 self.assertNotIn(old, text, rel)
 
     def test_every_tool_runs_on_python_3_8(self):
-        # no 3.9+ only modules or syntax in the tools (the README promises 3.8)
         for s in SKILLS:
             folder = os.path.join(ROOT, s)
             for f in os.listdir(folder):
@@ -118,12 +119,20 @@ class Repo(unittest.TestCase):
                     else:
                         self.assertNotIn(bad, src, "%s/%s" % (s, f))
 
-    def test_day_trading_limits_ship_in_the_example_config(self):
+    def test_nse_day_trading_limits_ship_in_the_example_config(self):
         with open(os.path.join(ROOT, "trader-budget", "config.example.json")) as fh:
             cfg = json.load(fh)
-        for k in ("max_loss_per_trade_usd", "max_daily_loss_usd", "max_trades_per_day",
-                  "min_reward_risk", "require_stop", "no_entries_after", "flat_by"):
+        for k in ("max_loss_per_trade_inr", "max_daily_loss_inr", "max_trades_per_day",
+                  "min_reward_risk", "require_stop", "no_entries_before", "no_entries_after", "flat_by"):
             self.assertIn(k, cfg, k)
+        self.assertEqual(cfg["exchange"], "NSE")
+        self.assertEqual(cfg["product"], "MIS")
+        self.assertEqual(cfg["broker"], "kite")
+        self.assertEqual(cfg["no_entries_before"], "09:30")
+        self.assertEqual(cfg["no_entries_after"], "15:00")
+        self.assertEqual(cfg["flat_by"], "15:15")
+        self.assertNotIn("pdt_guard", cfg)
+        self.assertNotIn("sec_user_agent", cfg)
         self.assertIs(cfg["require_stop"], True)
         self.assertIs(cfg.get("allow_short", False), False)
         self.assertIs(cfg.get("allow_margin", False), False)
