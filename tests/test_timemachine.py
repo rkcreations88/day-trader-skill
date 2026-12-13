@@ -1251,6 +1251,101 @@ class MomentumCoreCnc(unittest.TestCase):
         finally:
             mc._urlopen, mc._sleep = saved_open, saved_sleep
 
+    def test_incremental_update_split_refresh_and_portfolio_hysteresis(self):
+        def _chart(sym, rows):
+            # rows: [(ts, o, h, l, c, v, adj)]
+            return {
+                "chart": {
+                    "result": [{
+                        "meta": {"symbol": sym + ".NS"},
+                        "timestamp": [r[0] for r in rows],
+                        "indicators": {
+                            "quote": [{
+                                "open": [r[1] for r in rows], "high": [r[2] for r in rows],
+                                "low": [r[3] for r in rows], "close": [r[4] for r in rows],
+                                "volume": [r[5] for r in rows],
+                            }],
+                            "adjclose": [{"adjclose": [r[6] for r in rows]}],
+                        },
+                    }],
+                    "error": None,
+                }
+            }
+
+        # 1. Incremental merge appends new day cleanly when overlapping adjclose matches
+        old_doc = _chart("RELIANCE", [
+            (1704153600, 100, 102, 99, 101, 1000, 101.0),
+            (1704240000, 101, 103, 100, 102, 1100, 102.0),
+        ])
+        fresh_ok = _chart("RELIANCE", [
+            (1704240000, 101, 103, 100, 102, 1100, 102.0),
+            (1704326400, 102, 105, 101, 104, 1200, 104.0),
+        ])
+        merged, needs_full = mc.merge_yahoo_daily_docs(old_doc, fresh_ok)
+        self.assertFalse(needs_full)
+        _, ser = mc.parse_yahoo_daily(merged)
+        self.assertEqual(len(ser), 3)
+
+        # 2. Retroactive 2-for-1 split on overlapping date triggers full 10y refresh
+        fresh_split = _chart("RELIANCE", [
+            (1704240000, 101, 103, 100, 102, 1100, 51.0),
+            (1704326400, 51, 53, 50, 52, 2400, 52.0),
+        ])
+        merged2, needs_full2 = mc.merge_yahoo_daily_docs(old_doc, fresh_split)
+        self.assertIsNone(merged2)
+        self.assertTrue(needs_full2)
+
+        # 3. fetch --update preserves dropped held stock via --portfolio and auto-refreshes split stock
+        saved_open, saved_sleep = mc._urlopen, mc._sleep
+        calls = []
+        try:
+            def fake_open(req, timeout=25):
+                url = req.full_url
+                calls.append(url)
+                if "SPLITCO.NS" in url and "range=1mo" in url:
+                    doc = fresh_split
+                elif "SPLITCO.NS" in url:
+                    doc = _chart("SPLITCO", [
+                        (1704153600, 50, 51, 49, 50.5, 2000, 50.5),
+                        (1704240000, 50.5, 51.5, 50, 51.0, 2200, 51.0),
+                        (1704326400, 51, 53, 50, 52, 2400, 52.0),
+                    ])
+                else:
+                    doc = fresh_ok
+                return io.BytesIO(json.dumps(doc).encode("utf-8"))
+
+            mc._urlopen = fake_open
+            mc._sleep = lambda _s: None
+            with tempfile.TemporaryDirectory() as d:
+                out_d = os.path.join(d, "cache")
+                os.makedirs(out_d)
+                for fn in ("IDX_NSEI.json.gz", "RELIANCE.json.gz", "SPLITCO.json.gz"):
+                    with gzip.open(os.path.join(out_d, fn), "wt", encoding="utf-8") as fh:
+                        json.dump(old_doc, fh)
+                univ_f = os.path.join(d, "u.txt")
+                with open(univ_f, "w", encoding="utf-8") as fh:
+                    fh.write("RELIANCE|Reliance\nSPLITCO|SplitCo\n")
+                pf_f = os.path.join(d, "portfolio.json")
+                with open(pf_f, "w", encoding="utf-8") as fh:
+                    json.dump({"positions": [
+                        {"tradingsymbol": "DROPPEDCO", "qty": 10},
+                        {"tradingsymbol": "LIQUIDBEES", "qty": 50},
+                    ]}, fh)
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = mc.main([
+                        "fetch", "--mode", "nifty500", "--universe", univ_f,
+                        "--portfolio", pf_f, "--update", "--out", out_d, "--pause", "0", "--json",
+                    ])
+                self.assertEqual(rc, 0, err.getvalue())
+                rep = json.loads(out.getvalue())
+                self.assertEqual(rep["held_preserved"], ["DROPPEDCO"])
+                self.assertEqual(rep["split_refreshed"], 1)
+                self.assertEqual(rep["updated"], 2)  # ^NSEI + RELIANCE
+                self.assertTrue(os.path.isfile(os.path.join(out_d, "DROPPEDCO.json.gz")))
+        finally:
+            mc._urlopen, mc._sleep = saved_open, saved_sleep
+
 
 if __name__ == "__main__":
     unittest.main()

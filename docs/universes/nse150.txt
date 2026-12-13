@@ -1,0 +1,150 @@
+ADANIENT|Adani Enterprises Ltd.
+ADANIPORTS|Adani Ports and Special Economic Zone Ltd.
+APOLLOHOSP|Apollo Hospitals Enterprise Ltd.
+ASIANPAINT|Asian Paints Ltd.
+AXISBANK|Axis Bank Ltd.
+BAJAJ-AUTO|Bajaj Auto Ltd.
+BAJAJFINSV|Bajaj Finserv Ltd.
+BAJFINANCE|Bajaj Finance Ltd.
+BEL|Bharat Electronics Ltd.
+BHARTIARTL|Bharti Airtel Ltd.
+BSE|BSE Ltd.
+CIPLA|Cipla Ltd.
+COALINDIA|Coal India Ltd.
+DRREDDY|Dr. Reddy's Laboratories Ltd.
+EICHERMOT|Eicher Motors Ltd.
+ETERNAL|Eternal Ltd.
+GRASIM|Grasim Industries Ltd.
+HCLTECH|HCL Technologies Ltd.
+HDFCBANK|HDFC Bank Ltd.
+HDFCLIFE|HDFC Life Insurance Company Ltd.
+HINDALCO|Hindalco Industries Ltd.
+HINDUNILVR|Hindustan Unilever Ltd.
+ICICIBANK|ICICI Bank Ltd.
+INDIGO|InterGlobe Aviation Ltd.
+INFY|Infosys Ltd.
+ITC|ITC Ltd.
+JIOFIN|Jio Financial Services Ltd.
+JSWSTEEL|JSW Steel Ltd.
+KOTAKBANK|Kotak Mahindra Bank Ltd.
+LT|Larsen & Toubro Ltd.
+M&M|Mahindra & Mahindra Ltd.
+MARUTI|Maruti Suzuki India Ltd.
+MAXHEALTH|Max Healthcare Institute Ltd.
+NESTLEIND|Nestle India Ltd.
+NTPC|NTPC Ltd.
+ONGC|Oil & Natural Gas Corporation Ltd.
+POWERGRID|Power Grid Corporation of India Ltd.
+RELIANCE|Reliance Industries Ltd.
+SBILIFE|SBI Life Insurance Company Ltd.
+SBIN|State Bank of India
+SHRIRAMFIN|Shriram Finance Ltd.
+SUNPHARMA|Sun Pharmaceutical Industries Ltd.
+TATACONSUM|Tata Consumer Products Ltd.
+TATASTEEL|Tata Steel Ltd.
+TCS|Tata Consultancy Services Ltd.
+TECHM|Tech Mahindra Ltd.
+TITAN|Titan Company Ltd.
+TMPV|Tata Motors Passenger Vehicles Ltd.
+TRENT|Trent Ltd.
+ULTRACEMCO|UltraTech Cement Ltd.
+360ONE|360 ONE WAM Ltd.
+ABB|ABB India Ltd.
+ABREL|Aditya Birla Real Estate Ltd.
+ACMESOLAR|ACME Solar Holdings Ltd.
+ADANIPOWER|Adani Power Ltd.
+AFCONS|Afcons Infrastructure Ltd.
+AJANTPHARM|Ajanta Pharmaceuticals Ltd.
+ANANDRATHI|Anand Rathi Wealth Ltd.
+ANURAS|Anupam Rasayan India Ltd.
+APTUS|Aptus Value Housing Finance India Ltd.
+ASTERDM|Aster DM Quality Care Ltd.
+ATUL|Atul Ltd.
+AWL|AWL Agri Business Ltd.
+BALKRISIND|Balkrishna Industries Ltd.
+BANKINDIA|Bank of India
+BELRISE|Belrise Industries Ltd.
+BHARATFORG|Bharat Forge Ltd.
+BLS|BLS International Services Ltd.
+BRIGADE|Brigade Enterprises Ltd.
+CANBK|Canara Bank
+CARBORUNIV|Carborundum Universal Ltd.
+CDSL|Central Depository Services (India) Ltd.
+CESC|CESC Ltd.
+CHENNPETRO|Chennai Petroleum Corporation Ltd.
+CIEINDIA|CIE Automotive India Ltd.
+COCHINSHIP|Cochin Shipyard Ltd.
+CONCOR|Container Corporation of India Ltd.
+CRAFTSMAN|Craftsman Automation Ltd.
+CUB|City Union Bank Ltd.
+DABUR|Dabur India Ltd.
+DEEPAKNTR|Deepak Nitrite Ltd.
+DIXON|Dixon Technologies (India) Ltd.
+ECLERX|eClerx Services Ltd.
+ELGIEQUIP|Elgi Equipments Ltd.
+ENDURANCE|Endurance Technologies Ltd.
+EXIDEIND|Exide Industries Ltd.
+FIRSTCRY|Brainbees Solutions Ltd.
+FORTIS|Fortis Healthcare Ltd.
+GAIL|GAIL (India) Ltd.
+GILLETTE|Gillette India Ltd.
+GMDCLTD|Gujarat Mineral Development Corporation Ltd.
+GODREJIND|Godrej Industries Ltd.
+GRAPHITE|Graphite India Ltd.
+GVT&D|GE Vernova T&D India Ltd.
+HDBFS|HDB Financial Services Ltd.
+HEXT|Hexaware Technologies Ltd.
+HINDZINC|Hindustan Zinc Ltd.
+HSCL|Himadri Speciality Chemical Ltd.
+ICICIGI|ICICI Lombard General Insurance Company Ltd.
+IDFCFIRSTB|IDFC First Bank Ltd.
+IGL|Indraprastha Gas Ltd.
+INDIACEM|India Cements Ltd.
+INDUSTOWER|Indus Towers Ltd.
+IOB|Indian Overseas Bank
+IRCON|IRCON International Ltd.
+ITCHOTELS|ITC Hotels Ltd.
+JBMA|JBM Auto Ltd.
+JKTYRE|JK Tyre & Industries Ltd.
+JSWCEMENT|JSW Cement Ltd.
+JUBLINGREA|Jubilant Ingrevia Ltd.
+KALYANKJIL|Kalyan Jewellers India Ltd.
+KEI|KEI Industries Ltd.
+KIRLOSENG|Kirloskar Oil Eng Ltd.
+KSB|KSB Ltd.
+LENSKART|Lenskart Solutions Ltd.
+LINDEINDIA|Linde India Ltd.
+LTFOODS|LT Foods Ltd.
+M&MFIN|Mahindra & Mahindra Financial Services Ltd.
+MARICO|Marico Ltd.
+MEESHO|Meesho Ltd.
+MMTC|MMTC Ltd.
+MRF|MRF Ltd.
+MUTHOOTFIN|Muthoot Finance Ltd.
+NAUKRI|Info Edge (India) Ltd.
+NCC|NCC Ltd.
+NHPC|NHPC Ltd.
+NSLNISP|NMDC Steel Ltd.
+NYKAA|FSN E-Commerce Ventures Ltd.
+OLAELEC|Ola Electric Mobility Ltd.
+PARADEEP|Paradeep Phosphates Ltd.
+PERSISTENT|Persistent Systems Ltd.
+PGEL|PG Electroplast Ltd.
+PINELABS|Pine Labs Ltd.
+POLICYBZR|PB Fintech Ltd.
+POWERINDIA|Hitachi Energy India Ltd.
+PRIVISCL|Privi Speciality Chemicals Ltd.
+RADICO|Radico Khaitan Ltd
+RBLBANK|RBL Bank Ltd.
+RITES|RITES Ltd.
+RUBICON|Rubicon Research Ltd.
+SAILIFE|Sai Life Sciences Ltd.
+SBICARD|SBI Cards and Payment Services Ltd.
+SHREECEM|Shree Cement Ltd.
+SIGNATURE|Signatureglobal (India) Ltd.
+SONACOMS|Sona BLW Precision Forgings Ltd.
+SUNDARMFIN|Sundaram Finance Ltd.
+SWANCORP|Swan Corp Ltd.
+TARIL|Transformers And Rectifiers (India) Ltd.
+TATAELXSI|Tata Elxsi Ltd.
+TBOTEK|TBO Tek Ltd.

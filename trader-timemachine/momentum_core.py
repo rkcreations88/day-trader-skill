@@ -60,12 +60,25 @@ NSE_TXN_RATE = 0.0000307    # 0.00307% on buy & sell
 SEBI_RATE = 0.000001        # INR 10 / crore
 GST_RATE = 0.18             # 18% on brokerage + exchange txn + SEBI
 DP_CHARGE_INR = 15.34       # flat CDSL + Zerodha + GST per scrip on sell day
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def default_cache_root():
+    """Persistent local chart cache (survives macOS /tmp reboots without bloating git)."""
+    env_dir = os.environ.get("DAY_TRADER_CACHE_DIR", "").strip()
+    if env_dir:
+        return os.path.expanduser(env_dir)
+    xdg = os.environ.get("XDG_CACHE_HOME", "").strip()
+    base = os.path.expanduser(xdg) if xdg else os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "day-trader-skill")
+
 
 # Distinct universe modes so Core-150 and Full Nifty 500 stay cleanly separated
 MODES = {
     "core150": {
         "label": "Core-150 (150 large/upper-mid NSE stocks)",
-        "default_dir": os.path.join("trader", "sim", "mom10y"),
+        "cache_subdir": "mom10y",
+        "default_universe": os.path.join(REPO_ROOT, "docs", "universes", "nse150.txt"),
         "limit": 150,
         "top_n": 15,
         "keep_rank": 25,
@@ -76,7 +89,8 @@ MODES = {
     },
     "nifty500": {
         "label": "Full Nifty 500 (~500 NSE stocks, mid/small-cap liquidity guard)",
-        "default_dir": os.path.join("trader", "sim", "mom10y-500"),
+        "cache_subdir": "mom10y-500",
+        "default_universe": os.path.join(REPO_ROOT, "docs", "universes", "nifty500.txt"),
         "limit": 0,  # 0 = fetch all symbols in universe file
         "top_n": 20,
         "keep_rank": 35,
@@ -92,7 +106,9 @@ def resolve_mode_defaults(mode):
     key = str(mode or "core150").strip().lower()
     if key not in MODES:
         raise MomError("unknown --mode %r (choose: %s)" % (mode, ", ".join(sorted(MODES.keys()))))
-    return key, dict(MODES[key])
+    cfg = dict(MODES[key])
+    cfg["default_dir"] = os.path.join(default_cache_root(), cfg["cache_subdir"])
+    return key, cfg
 
 
 class MomError(Exception):
@@ -791,16 +807,114 @@ def format_report_text(res):
 
 # ---------------------------------------------------------------- CLI
 
-def _read_syms(a, default_limit=150):
+def read_portfolio_symbols(portfolio_path):
+    """Read currently held equity symbols (qty > 0) from trader/portfolio.json."""
+    if not portfolio_path or not os.path.isfile(portfolio_path):
+        return []
+    try:
+        with open(portfolio_path, encoding="utf-8") as fh:
+            doc = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    out = []
+    for p in (doc.get("positions") or []) if isinstance(doc, dict) else []:
+        if not isinstance(p, dict):
+            continue
+        qty = p.get("qty", p.get("shares", p.get("quantity", 1)))
+        try:
+            if float(qty) <= 0:
+                continue
+        except (ValueError, TypeError):
+            continue
+        sym = normalize_symbol(str(p.get("tradingsymbol") or p.get("ticker") or p.get("symbol") or ""))
+        if sym and not sym.startswith("^") and sym != "LIQUIDBEES" and sym not in out:
+            out.append(sym)
+    return out
+
+
+def merge_yahoo_daily_docs(existing_doc, fresh_doc, adj_tol=0.005):
+    """Incrementally merge a recent Yahoo v8 daily chart (e.g. range=1mo) into a cached 10y chart.
+    Returns (merged_doc, needs_full_refresh). If overlapping adjclose values diverge by > adj_tol
+    (stock split, bonus, or special dividend), returns (None, True) so the caller re-fetches 10y."""
+    def _extract(doc):
+        res = ((doc.get("chart") or {}).get("result") or []) if isinstance(doc, dict) else []
+        if not res:
+            return None, {}
+        r0 = res[0] or {}
+        stamps = r0.get("timestamp") or []
+        ind = r0.get("indicators") or {}
+        q = (ind.get("quote") or [{}])[0] or {}
+        adj_a = ((ind.get("adjclose") or [{}])[0] or {}).get("adjclose") or []
+        o_a, h_a, l_a, c_a, v_a = (q.get(k) or [] for k in ("open", "high", "low", "close", "volume"))
+        by_day = {}
+        for i, ts in enumerate(stamps):
+            if ts is None or i >= len(c_a) or c_a[i] is None:
+                continue
+            d_iso = to_ist(utc_of(ts)).date().isoformat()
+            by_day[d_iso] = (
+                int(ts),
+                o_a[i] if i < len(o_a) else None,
+                h_a[i] if i < len(h_a) else None,
+                l_a[i] if i < len(l_a) else None,
+                c_a[i],
+                v_a[i] if i < len(v_a) else None,
+                adj_a[i] if i < len(adj_a) else None,
+            )
+        return r0.get("meta") or {}, by_day
+
+    old_meta, old_days = _extract(existing_doc)
+    new_meta, new_days = _extract(fresh_doc)
+    if not old_days or not new_days:
+        return None, True
+
+    # Detect retroactive split / bonus / special-dividend adjustments on overlapping dates
+    overlap = sorted(set(old_days) & set(new_days))
+    for d in overlap:
+        old_adj = old_days[d][6]
+        new_adj = new_days[d][6]
+        if old_adj is not None and new_adj is not None and float(old_adj) > 0 and float(new_adj) > 0:
+            rel = abs(float(new_adj) - float(old_adj)) / float(old_adj)
+            if rel > float(adj_tol):
+                return None, True
+
+    merged_days = dict(old_days)
+    merged_days.update(new_days)
+    ordered = [merged_days[d] for d in sorted(merged_days.keys())]
+    meta = dict(old_meta)
+    meta.update(new_meta)
+    merged_doc = {
+        "chart": {
+            "result": [{
+                "meta": meta,
+                "timestamp": [row[0] for row in ordered],
+                "indicators": {
+                    "quote": [{
+                        "open": [row[1] for row in ordered],
+                        "high": [row[2] for row in ordered],
+                        "low": [row[3] for row in ordered],
+                        "close": [row[4] for row in ordered],
+                        "volume": [row[5] for row in ordered],
+                    }],
+                    "adjclose": [{"adjclose": [row[6] for row in ordered]}],
+                },
+            }],
+            "error": None,
+        }
+    }
+    return merged_doc, False
+
+
+def _read_syms(a, default_limit=150, default_universe=None):
     syms = []
+    univ_path = a.universe or (default_universe if (not a.symbols and default_universe and os.path.isfile(default_universe)) else None)
     if a.symbols:
         for t in re.split(r"[,\s]+", a.symbols):
             if t.strip():
                 syms.append(normalize_symbol(t))
-    elif a.universe:
-        if not os.path.isfile(a.universe):
-            raise MomError("universe file not found: %s" % a.universe)
-        with open(a.universe, encoding="utf-8") as fh:
+    elif univ_path:
+        if not os.path.isfile(univ_path):
+            raise MomError("universe file not found: %s" % univ_path)
+        with open(univ_path, encoding="utf-8") as fh:
             for ln in fh:
                 ln = ln.strip()
                 if ln and not ln.startswith("#"):
@@ -821,44 +935,74 @@ def cmd_fetch(a):
     mode_key, mcfg = resolve_mode_defaults(a.mode)
     out_dir = a.out or mcfg["default_dir"]
     os.makedirs(out_dir, exist_ok=True)
-    syms = _read_syms(a, default_limit=mcfg["limit"])
+    syms = _read_syms(a, default_limit=mcfg["limit"], default_universe=mcfg.get("default_universe"))
+    # Preserve currently held stocks even if they dropped out of Nifty 500 during an NSE rebalance
+    held_extra = []
+    for hsym in read_portfolio_symbols(getattr(a, "portfolio", None)):
+        if hsym not in syms:
+            syms.append(hsym)
+            held_extra.append(hsym)
     all_targets = ["^NSEI"] + syms
     seed_dir = getattr(a, "seed_dir", None)
-    ok, seeded, failed = 0, 0, {}
+    do_update = bool(getattr(a, "update", False))
+    upd_range = getattr(a, "update_range", "1mo") or "1mo"
+    ok, seeded, updated, split_refreshed, failed = 0, 0, 0, 0, {}
     net_calls = 0
     for i, sym in enumerate(all_targets):
         fname = "%s.json.gz" % sym.replace("^", "IDX_")
         out_p = os.path.join(out_dir, fname)
-        if a.resume and os.path.isfile(out_p):
+        if not do_update and a.resume and os.path.isfile(out_p):
             ok += 1
             continue
-        if seed_dir:
+        if not os.path.isfile(out_p) and seed_dir:
             seed_p = os.path.join(seed_dir, fname)
             if os.path.isfile(seed_p):
                 shutil.copy2(seed_p, out_p)
-                ok += 1
                 seeded += 1
-                continue
+                if not do_update:
+                    ok += 1
+                    continue
         if net_calls and a.pause:
             _sleep(a.pause)
         net_calls += 1
         try:
-            doc = fetch_yahoo_daily(sym, rng=a.range)
-            with gzip.open(out_p, "wt", encoding="utf-8") as fh:
-                json.dump(doc, fh, separators=(",", ":"))
-            ok += 1
-        except MomError as exc:
+            if do_update and os.path.isfile(out_p):
+                with gzip.open(out_p, "rt", encoding="utf-8") as fh:
+                    existing_doc = json.load(fh)
+                fresh_doc = fetch_yahoo_daily(sym, rng=upd_range)
+                merged_doc, needs_full = merge_yahoo_daily_docs(existing_doc, fresh_doc)
+                if needs_full:
+                    if a.pause:
+                        _sleep(a.pause)
+                    net_calls += 1
+                    merged_doc = fetch_yahoo_daily(sym, rng=a.range)
+                    split_refreshed += 1
+                else:
+                    updated += 1
+                with gzip.open(out_p, "wt", encoding="utf-8") as fh:
+                    json.dump(merged_doc, fh, separators=(",", ":"))
+                ok += 1
+            else:
+                doc = fetch_yahoo_daily(sym, rng=a.range)
+                with gzip.open(out_p, "wt", encoding="utf-8") as fh:
+                    json.dump(doc, fh, separators=(",", ":"))
+                ok += 1
+        except (MomError, OSError, ValueError) as exc:
             failed[sym] = str(exc)
         if not a.json and (i + 1) % 50 == 0:
-            print("  [%s] progress %d/%d (%d ok, %d seeded, %d failed)..." % (
-                mode_key, i + 1, len(all_targets), ok, seeded, len(failed)), file=sys.stderr)
-    rep = {"mode": mode_key, "out": out_dir, "range": a.range, "requested": len(all_targets),
-           "saved": ok, "seeded": seeded, "fetched": net_calls - len(failed), "failed": failed}
+            print("  [%s] progress %d/%d (%d ok, %d seeded, %d updated, %d failed)..." % (
+                mode_key, i + 1, len(all_targets), ok, seeded, updated, len(failed)), file=sys.stderr)
+    rep = {
+        "mode": mode_key, "out": out_dir, "range": a.range, "requested": len(all_targets),
+        "held_preserved": held_extra, "saved": ok, "seeded": seeded,
+        "updated": updated, "split_refreshed": split_refreshed,
+        "fetched": max(0, ok - seeded - updated - split_refreshed), "failed": failed,
+    }
     if a.json:
         print(json.dumps(rep, indent=2))
     else:
-        print("Mode [%s]: %d/%d daily charts (%s) -> %s (%d seeded, %d fetched, %d failed)." % (
-            mode_key, ok, len(all_targets), a.range, out_dir, seeded, max(0, net_calls - len(failed)), len(failed)))
+        print("Mode [%s]: %d/%d daily charts -> %s (%d seeded, %d updated, %d split-refreshed, %d failed)." % (
+            mode_key, ok, len(all_targets), out_dir, seeded, updated, split_refreshed, len(failed)))
     return 0 if ok > 1 else 1
 
 
@@ -960,8 +1104,10 @@ def cmd_today(a):
     mode_key, mcfg = resolve_mode_defaults(a.mode)
     data_dir = a.dir or mcfg["default_dir"]
     top_n = _pick(a.top_n, mcfg["top_n"])
+    keep_rank = _pick(a.keep_rank, mcfg["keep_rank"])
     min_adv = _pick(a.min_adv_cr, mcfg["min_adv_cr"])
     max_vol = _pick(a.max_ann_vol, mcfg["max_ann_vol"])
+    held = read_portfolio_symbols(getattr(a, "portfolio", None))
     stocks, bench = load_daily_dir(data_dir)
     dates, bench_c, mat = _prepare_arrays(stocks, bench)
     idx = len(dates) - 1
@@ -974,41 +1120,67 @@ def cmd_today(a):
             in_bear = bench_c[idx] < b_sma
     ranked = score_universe_at(idx, mat, stock_sma=a.stock_sma, min_price=a.min_price,
                                min_adv_cr=min_adv, max_ann_vol=max_vol)
-    chosen = ranked[:top_n]
+    rank_idx = {r["symbol"]: rk + 1 for rk, r in enumerate(ranked)}
+    by_sym = {r["symbol"]: r for r in ranked}
     exposure = float(a.bear_exposure) if in_bear else 1.0
-    raw_w = [1.0 / max(10.0, r["ann_vol_pct"]) for r in chosen] if chosen else []
+
+    # Apply the exact same keep_rank hysteresis as run_backtest when --portfolio is provided
+    chosen = []
+    if exposure > 0.01:
+        for sym in sorted(held, key=lambda s: rank_idx.get(s, 99999)):
+            if sym in rank_idx and rank_idx[sym] <= int(keep_rank) and len(chosen) < int(top_n):
+                chosen.append((by_sym[sym], "KEEP", rank_idx[sym]))
+        chosen_set = {r["symbol"] for r, _, _ in chosen}
+        for r in ranked:
+            if len(chosen) >= int(top_n):
+                break
+            if r["symbol"] not in chosen_set:
+                chosen.append((r, "NEW", rank_idx[r["symbol"]]))
+                chosen_set.add(r["symbol"])
+    chosen_syms = {r["symbol"] for r, _, _ in chosen}
+    exits = [sym for sym in held if sym not in chosen_syms]
+
+    if a.weighting == "equal":
+        raw_w = [1.0 for _ in chosen]
+    else:
+        raw_w = [1.0 / max(10.0, r["ann_vol_pct"]) for r, _, _ in chosen]
     sw = sum(raw_w) or 1.0
     allocs = []
     used = 0.0
-    for r, w in zip(chosen, raw_w):
+    for (r, status, rk), w in zip(chosen, raw_w):
         wt = min(0.12, exposure * (w / sw))
         inr = a.capital * wt
         sh = int(inr // r["price"]) if r["price"] > 0 else 0
         actual = round(sh * r["price"], 2)
         used += actual
-        allocs.append(dict(r, weight_pct=round(wt * 100.0, 2), shares=sh, amount_inr=actual))
+        allocs.append(dict(r, rank=rk, status=status, weight_pct=round(wt * 100.0, 2),
+                           shares=sh, amount_inr=actual))
     liquid_inr = round(max(0.0, a.capital - used), 2)
     doc = {
         "mode": mode_key, "universe_size": len(stocks),
+        "weighting": a.weighting, "keep_rank": keep_rank,
         "as_of": dates[idx], "regime": "BEAR (Nifty < 200-DMA)" if in_bear else "BULL (Nifty >= 200-DMA)",
         "nifty_close": round(bench_c[idx], 2) if bench_c[idx] else None,
         "nifty_200dma": round(b_sma, 2) if b_sma else None,
         "capital_inr": a.capital, "equity_allocated_inr": round(used, 2),
-        "liquidbees_cash_inr": liquid_inr, "picks": allocs,
+        "liquidbees_cash_inr": liquid_inr, "exits": exits, "picks": allocs,
     }
     if a.json:
         print(json.dumps(doc, indent=2))
     else:
-        print("NSE Momentum Core [%s | %d stocks] as of %s | Regime: %s (Nifty %s vs 200-DMA %s)" % (
-            mode_key.upper(), len(stocks), doc["as_of"], doc["regime"], doc["nifty_close"], doc["nifty_200dma"]))
+        print("NSE Momentum Core [%s | %d stocks | %s] as of %s | Regime: %s (Nifty %s vs 200-DMA %s)" % (
+            mode_key.upper(), len(stocks), a.weighting, doc["as_of"], doc["regime"],
+            doc["nifty_close"], doc["nifty_200dma"]))
         print("Capital: INR %s | Equity: INR %s | LiquidBees Cash: INR %s" % (
             _fmt_inr(a.capital, 0), _fmt_inr(used, 0), _fmt_inr(liquid_inr, 0)))
-        print("%-12s | %6s | %7s | %7s | %6s | %8s | %5s | %10s" % (
-            "Symbol", "Score", "6mRet%", "3mRet%", "Vol%", "Price", "Qty", "Amount INR"))
-        print("-" * 82)
+        if exits:
+            print("Exits (dropped out of keep_rank=%d / filters): %s" % (keep_rank, ", ".join(exits)))
+        print("%-4s | %-12s | %-4s | %6s | %7s | %7s | %6s | %8s | %5s | %10s" % (
+            "Rk", "Symbol", "Act", "Score", "6mRet%", "3mRet%", "Vol%", "Price", "Qty", "Amount INR"))
+        print("-" * 96)
         for p in allocs:
-            print("%-12s | %6.2f | %+6.1f%% | %+6.1f%% | %5.1f%% | %8.2f | %5d | %10s" % (
-                p["symbol"], p["score"], p["ret_long_pct"], p["ret_short_pct"],
+            print("%4d | %-12s | %-4s | %6.2f | %+6.1f%% | %+6.1f%% | %5.1f%% | %8.2f | %5d | %10s" % (
+                p["rank"], p["symbol"], p["status"], p["score"], p["ret_long_pct"], p["ret_short_pct"],
                 p["ann_vol_pct"], p["price"], p["shares"], _fmt_inr(p["amount_inr"], 0)))
     return 0
 
@@ -1017,17 +1189,21 @@ def build_parser():
     ap = argparse.ArgumentParser(description="10-Year NSE Cross-Sectional Momentum (CNC Delivery, INR 0 Brokerage).")
     sub = ap.add_subparsers(dest="cmd")
 
-    p = sub.add_parser("fetch", help="download 10y daily Yahoo .NS charts + ^NSEI benchmark")
+    p = sub.add_parser("fetch", help="download or incrementally update 10y daily Yahoo .NS charts + ^NSEI benchmark")
     p.add_argument("--mode", choices=sorted(MODES.keys()), default="core150",
-                   help="universe preset: core150 (150 cap) or nifty500 (full Nifty 500, separate folder)")
+                   help="universe preset: core150 (150 cap) or nifty500 (full Nifty 500, separate cache)")
     p.add_argument("--symbols", help="comma/space separated NSE symbols")
-    p.add_argument("--universe", help="universe.txt (e.g. nifty500.txt)")
+    p.add_argument("--universe", help="universe.txt (defaults to committed docs/universes/ list for mode)")
     p.add_argument("--limit", type=int, default=None, help="max symbols (0 = all; defaults to mode preset)")
     p.add_argument("--range", default="10y")
     p.add_argument("--pause", type=float, default=PAUSE)
-    p.add_argument("--resume", action="store_true")
+    p.add_argument("--resume", action="store_true", help="skip symbols already cached in --out")
+    p.add_argument("--update", action="store_true",
+                   help="incrementally append recent bars (--update-range) into cached 10y files; auto-refreshes 10y on splits")
+    p.add_argument("--update-range", default="1mo", help="Yahoo range for --update incremental merges (default 1mo)")
+    p.add_argument("--portfolio", help="optional trader/portfolio.json; preserves held symbols even if dropped from index")
     p.add_argument("--seed-dir", help="optional existing chart dir to copy cached symbols from before fetching")
-    p.add_argument("--out", default=None, help="output dir (defaults to mode preset)")
+    p.add_argument("--out", default=None, help="output dir (defaults to ~/.cache/day-trader-skill/<mode>)")
     p.add_argument("--json", action="store_true")
 
     for name, htxt in (("run", "run 10-year CNC momentum backtest"),
@@ -1036,28 +1212,30 @@ def build_parser():
         p = sub.add_parser(name, help=htxt)
         p.add_argument("--mode", choices=sorted(MODES.keys()), default="core150",
                        help="universe preset: core150 (top=15, ADV>=5Cr, 10bps) or nifty500 (top=20, ADV>=10Cr, 15bps)")
-        p.add_argument("--dir", default=None, help="directory of daily Yahoo .json.gz files (defaults to mode preset)")
+        p.add_argument("--dir", default=None, help="directory of daily Yahoo .json.gz files (defaults to persistent mode cache)")
         p.add_argument("--capital", type=float, default=1000000.0)
         p.add_argument("--min-adv-cr", type=float, default=None, help="min 20d avg turnover in INR Crores (defaults to mode preset)")
         p.add_argument("--max-ann-vol", type=float, default=None, help="max 60d annualized stock vol (defaults to mode preset)")
         p.add_argument("--json", action="store_true")
         if name in ("run", "today"):
             p.add_argument("--top-n", type=int, default=None, help="target holdings count (defaults to mode preset)")
+            p.add_argument("--keep-rank", type=int, default=None, help="hysteresis keep rank (defaults to mode preset)")
+            p.add_argument("--weighting", choices=["inv-vol", "equal"], default="inv-vol")
             p.add_argument("--stock-sma", type=int, default=100)
             p.add_argument("--regime-sma", type=int, default=200)
             p.add_argument("--bear-exposure", type=float, default=0.0)
             p.add_argument("--min-price", type=float, default=50.0)
+        if name == "today":
+            p.add_argument("--portfolio", help="optional trader/portfolio.json to apply keep_rank hysteresis and show exits")
         if name in ("run", "sweep"):
             p.add_argument("--cash-yield", type=float, default=6.0, help="LiquidBees / T-bill annual yield %% (default 6.0)")
             p.add_argument("--slippage-bps", type=float, default=None, help="per-leg delivery slippage bps (defaults to mode preset)")
         if name == "run":
-            p.add_argument("--keep-rank", type=int, default=None, help="hysteresis keep rank (defaults to mode preset)")
             p.add_argument("--rebalance-days", type=int, default=21)
             p.add_argument("--lookback-long", type=int, default=126)
             p.add_argument("--lookback-short", type=int, default=63)
             p.add_argument("--skip-days", type=int, default=5)
             p.add_argument("--score-mode", choices=["sharpe", "raw"], default="sharpe")
-            p.add_argument("--weighting", choices=["inv-vol", "equal"], default="inv-vol")
             p.add_argument("--target-vol", type=float, default=0.0, help="optional annual vol target (e.g. 0.15)")
             p.add_argument("--start-date", help="YYYY-MM-DD")
             p.add_argument("--end-date", help="YYYY-MM-DD")
