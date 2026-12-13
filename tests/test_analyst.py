@@ -117,6 +117,12 @@ class Cli(unittest.TestCase):
         self.assertEqual(code3, 2)
         self.assertIn("UNKNOWN", err3)
 
+        # Suffix-only or empty RSS title must not match unrelated companies
+        self.assertFalse(facts._rss_matches("India Limited", "General", "https://example/X_1.pdf",
+                                            "RELIANCE", "Reliance Industries Limited"))
+        self.assertFalse(facts._rss_matches("", "General", "https://example/X_1.pdf",
+                                            "RELIANCE", "Reliance Industries Limited"))
+
     def test_metrics_example_has_all_five_nse_blue_chips(self):
         with open(os.path.join(ROOT, "trader-analyst", "metrics.example.json"), encoding="utf-8") as fh:
             doc = json.load(fh)

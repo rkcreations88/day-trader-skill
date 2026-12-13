@@ -190,6 +190,20 @@ class PaperAndLiveFlow(unittest.TestCase):
         self.assertEqual(pos["lots"][0]["date"], "2026-12-11")
         self.assertEqual(pos["lots"][0]["shares"], 8)
 
+    def test_failed_apply_fill_does_not_mutate_broker_state(self):
+        self.assertEqual(self.run_risk(), 0)
+        self.assertEqual(run(self.args("approve", "--index", "1", "--reply", "yes"))[0], 0)
+        # Invalid fractional filled-qty fails apply_fill -> broker state stays "approved" so retry succeeds
+        rc_bad, _, err_bad = run(self.args("result", "--index", "1", "--status", "placed",
+                                           "--filled-qty", "10.5", "--filled-price", "1285.50",
+                                           "--portfolio", self.pf))
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("whole shares", err_bad)
+        rc_ok, _, err_ok = run(self.args("result", "--index", "1", "--status", "placed",
+                                         "--filled-qty", "40", "--filled-price", "1285.50",
+                                         "--portfolio", self.pf))
+        self.assertEqual(rc_ok, 0, err_ok)
+
 
 if __name__ == "__main__":
     unittest.main()

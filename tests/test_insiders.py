@@ -113,6 +113,47 @@ class InsidersTest(unittest.TestCase):
             self.assertEqual(j2["new_deals"], [])
             self.assertEqual(j2["new_filings"], [])
 
+    def test_regression_seen_chronological_trim_invalid_date_oi_sort_and_short_company(self):
+        # 1. seen trims oldest entries chronologically, never evicting new block:* entries
+        with tempfile.TemporaryDirectory() as tmp:
+            state = os.path.join(tmp, "state.json")
+            with open(state, "w", encoding="utf-8") as fh:
+                json.dump({"seen": ["sast:old-%04d" % i for i in range(5000)]}, fh)
+            rc1, _, err1 = run(["new", "--offline", IDIR, "--state", state, "--universe", UNIV, "--json"])
+            self.assertEqual(rc1, 0, err1)
+            rc2, out2, _ = run(["new", "--offline", IDIR, "--state", state, "--universe", UNIV, "--json"])
+            self.assertEqual(rc2, 1)
+            self.assertEqual(json.loads(out2)["new_deals"], [])
+
+        # 2. invalid --date exits cleanly with InsiderError (exit 1, no traceback)
+        rc_bad, _, err_bad = run(["flows", "--date", "11-12-2026", "--offline", IDIR])
+        self.assertEqual(rc_bad, 1)
+        self.assertIn("YYYY-MM-DD", err_bad)
+
+        # 3. offline participant OI picks Dec 11 over Jan 28 despite '28' > '11'
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(IDIR, "fao_participant_oi_11122026.csv"), encoding="utf-8") as fh:
+                dec_csv = fh.read()
+            jan_csv = dec_csv.replace("Dec 11, 2026", "Jan 28, 2026")
+            with open(os.path.join(tmp, "fao_participant_oi_28012026.csv"), "w", encoding="utf-8") as fh:
+                fh.write(jan_csv)
+            with open(os.path.join(tmp, "fao_participant_oi_11122026.csv"), "w", encoding="utf-8") as fh:
+                fh.write(dec_csv)
+            doc = ins.load_flows(offline=tmp)
+            self.assertEqual(doc["as_of"], "2026-12-11")
+
+        # 4. short stripped company name ("IT India Ltd" -> "it") must not match unrelated "titan"
+        xml = (
+            b'<rss version="2.0"><channel><item>'
+            b'<title>IT India Ltd</title>'
+            b'<link>https://nsearchives.nseindia.com/corporate/xbrl/IT_9999.xml</link>'
+            b'<pubDate>11-Dec-2026 16:00</pubDate>'
+            b'<description>Equity</description>'
+            b'</item></channel></rss>'
+        )
+        rows = ins.parse_disclosure_rss(xml, "pit", {"titan company": "TITAN", "reliance": "RELIANCE"})
+        self.assertIsNone(rows[0]["symbol"])
+
 
 if __name__ == "__main__":
     unittest.main()

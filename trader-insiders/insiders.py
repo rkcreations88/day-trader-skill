@@ -286,7 +286,7 @@ def parse_disclosure_rss(data, kind, name_to_sym=None):
         pub = _text(it, "pubDate")
         cn = _norm_company(company)
         sym = name_to_sym.get(cn)
-        if not sym and cn:
+        if not sym and cn and len(cn) >= 5:
             for k, v in name_to_sym.items():
                 if len(k) >= 5 and (k in cn or cn in k):
                     sym = v
@@ -408,17 +408,31 @@ def parse_participant_oi(data, source_date=None):
             "fii_index_long_pct": lp, "fii_regime": regime}
 
 
+def _parse_iso_date(date_str):
+    try:
+        return _dt.date.fromisoformat(str(date_str).strip())
+    except ValueError:
+        raise InsiderError('--date wants YYYY-MM-DD, got %r' % date_str)
+
+
+def _oi_file_sort_key(name):
+    m = re.match(r"^fao_participant_oi_(\d{2})(\d{2})(\d{4})\.csv$", name)
+    if m:
+        return (int(m.group(3)), int(m.group(2)), int(m.group(1)), name)
+    return (0, 0, 0, name)
+
+
 def load_flows(date_str=None, offline=None):
     if offline:
         if os.path.isfile(offline):
             with open(offline, "rb") as fh:
                 return parse_participant_oi(fh.read(), date_str)
         if date_str:
-            d = _dt.date.fromisoformat(date_str)
+            d = _parse_iso_date(date_str)
             cands = ["fao_participant_oi_%s.csv" % d.strftime("%d%m%Y"), "fao_participant_oi.csv"]
         else:
             cands = sorted((f for f in os.listdir(offline) if f.startswith("fao_participant_oi") and f.endswith(".csv")),
-                           reverse=True)
+                           key=_oi_file_sort_key, reverse=True)
         for name in cands:
             p = os.path.join(offline, name)
             if os.path.isfile(p):
@@ -426,7 +440,7 @@ def load_flows(date_str=None, offline=None):
                     return parse_participant_oi(fh.read(), date_str)
         raise InsiderError("no fao_participant_oi*.csv found in %s" % offline)
     if date_str:
-        d = _dt.date.fromisoformat(date_str)
+        d = _parse_iso_date(date_str)
         raw = download(PART_OI_URL % d.strftime("%d%m%Y"))
         return parse_participant_oi(raw, d.isoformat())
     # Walk back up to 10 days to find the latest published trading day's EOD file
@@ -548,7 +562,8 @@ def cmd_new(a):
     watch = watched_symbols(a.portfolio, a.watchlist)
     _, name_to_sym = universe_maps(a.universe)
     state = load_json(a.state) or {}
-    seen = set(state.get("seen") or [])
+    seen_list = list(state.get("seen") or [])
+    seen = set(seen_list)
     history = list(state.get("deal_history") or [])
     deals, notes1 = load_deals("all", a.offline)
     deals = filter_deals(deals, a.symbol, a.client, a.min_value_cr, None)
@@ -577,10 +592,13 @@ def cmd_new(a):
         for d in deals:
             if d["id"] not in seen:
                 seen.add(d["id"])
+                seen_list.append(d["id"])
                 history.append(d)
         for f in filings:
-            seen.add(f["id"])
-        state["seen"] = sorted(seen)[-5000:]
+            if f["id"] not in seen:
+                seen.add(f["id"])
+                seen_list.append(f["id"])
+        state["seen"] = seen_list[-5000:]
         state["deal_history"] = history[-1000:]
         state["last_check"] = _dt.datetime.now(_dt.timezone.utc).replace(microsecond=0).strftime("%Y-%m-%dT%H:%M:%SZ")
         folder = os.path.dirname(a.state)

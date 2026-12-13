@@ -205,6 +205,20 @@ class NseRiskChecks(unittest.TestCase):
         res_live = check.check([reliance_order()], cfg(paper=False), now=at(NOW))
         self.assertTrue(any("LIVE account" in w for w in res_live["warnings"]))
 
+        # Short entry (allow_short: true) passes (stop, ref) to indian_charges so STT hits sell leg (ref)
+        short_ord = {
+            "variety": "regular", "exchange": "NSE", "tradingsymbol": "RELIANCE",
+            "transaction_type": "SELL", "quantity": 40, "product": "MIS",
+            "order_type": "LIMIT", "validity": "DAY", "price": 1285.5,
+            "stop_loss": {"trigger_price": 1293.0, "price": 1294.0},
+            "take_profit": {"price": 1278.0},
+            "plan": {"entry": 1285.5, "stop": 1293.0, "target": 1278.0},
+        }
+        res_short = check.check([short_ord], cfg(allow_short=True), now=at(NOW))
+        self.assertEqual(verdicts(res_short), ["PASS"], res_short["results"][0]["reasons"])
+        expected_ch = check.indian_charges(1293.0, 1285.5, 40, "MIS")["total"]
+        self.assertEqual(res_short["results"][0]["net_max_loss"], round(300.0 + expected_ch, 2))
+
 
 if __name__ == "__main__":
     unittest.main()

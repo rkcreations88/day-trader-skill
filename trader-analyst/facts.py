@@ -394,7 +394,7 @@ def _rss_matches(title, desc, link, sym, company_name):
     if company_name:
         cn = _norm_company(company_name)
         tn = _norm_company(title)
-        if cn and len(cn) >= 4 and (cn == tn or cn in tn or tn in cn):
+        if cn and len(cn) >= 4 and len(tn) >= 4 and (cn == tn or cn in tn or tn in cn):
             return True
     hay = ("%s %s" % (title or "", desc or "")).upper()
     return len(sym) >= 3 and bool(re.search(r"(?<![A-Z0-9])%s(?![A-Z0-9])" % re.escape(sym), hay))

@@ -561,7 +561,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     risk_ps = risk_p / 100.0
                     shares = q if q is not None else 0
                     max_loss = round(shares * risk_ps, 2)
-                    ch_stop = indian_charges(ref, stop, shares, prod) if shares > 0 else {"total": 0.0}
+                    buy_s, sell_s = (ref, stop) if long else (stop, ref)
+                    ch_stop = indian_charges(buy_s, sell_s, shares, prod) if shares > 0 else {"total": 0.0}
                     net_max_loss = round(max_loss + ch_stop["total"], 2)
                     cap = _f(c.get("max_loss_per_trade_inr"))
                     if cap and max_loss > cap + PAISA_EPS:
@@ -577,7 +578,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                                          % (money(target), "above" if long else "below", money(ref)))
                         else:
                             rr = round(int(round(abs(target - ref) * 100)) / float(risk_p), 2)
-                            ch_tgt = indian_charges(ref, target, shares, prod) if shares > 0 else {"total": 0.0}
+                            buy_t, sell_t = (ref, target) if long else (target, ref)
+                            ch_tgt = indian_charges(buy_t, sell_t, shares, prod) if shares > 0 else {"total": 0.0}
                             gross_gain = round(shares * abs(target - ref), 2)
                             net_gain = round(gross_gain - ch_tgt["total"], 2)
                             net_rr = round(net_gain / net_max_loss, 2) if net_max_loss > 0 else 0.0

@@ -282,7 +282,7 @@ def _match_nse_symbol(title, desc, link, watch):
             continue
         if cname:
             cn = _norm_company(cname)
-            if cn and len(cn) >= 4 and (cn == title_norm or cn in title_norm or title_norm in cn):
+            if cn and len(cn) >= 4 and len(title_norm) >= 4 and (cn == title_norm or cn in title_norm or title_norm in cn):
                 matched.append(sym)
                 continue
         if len(sym) >= 3 and re.search(r"(?<![A-Z0-9])%s(?![A-Z0-9])" % re.escape(sym), hay_upper):

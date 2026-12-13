@@ -44,6 +44,17 @@ class Feeds(unittest.TestCase):
         self.assertEqual(len(bm), 1)
         self.assertTrue(bm[0]["important"])
 
+        # Empty or suffix-only titles ("India Limited" -> "") must not match watched symbols
+        blank = (
+            b'<rss version="2.0"><channel>'
+            b'<item><title>India Limited</title><link>https://nsearchives.nseindia.com/corporate/X_1.pdf</link>'
+            b'<pubDate>11-Dec-2026 09:05:00</pubDate><description>General</description></item>'
+            b'<item><title></title><link>https://nsearchives.nseindia.com/corporate/Y_1.pdf</link>'
+            b'<pubDate>11-Dec-2026 09:06:00</pubDate><description>General</description></item>'
+            b'</channel></rss>'
+        )
+        self.assertEqual(news.parse_nse_rss(blank, watch, "NSE Filing", "filing"), [])
+
     def test_ist_conversion_and_symbols(self):
         utc = datetime.datetime(2026, 12, 11, 3, 45, tzinfo=datetime.timezone.utc)
         self.assertEqual(news.to_ist(utc).strftime("%H:%M"), "09:15")

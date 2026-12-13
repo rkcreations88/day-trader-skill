@@ -603,11 +603,13 @@ def cmd_result(a):
         new["broker_order_id"] = "PAPER-%s-%d" % (today.replace("-", ""), a.index)
     if a.note:
         new["note"] = a.note
+    filled = a.status == "placed" and a.filled_qty and a.filled_price
+    if filled:
+        apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today)
     state["orders"].append(new)
     write_json(a.state, state)
     print("Recorded order %d as %s." % (a.index, a.status))
-    if a.status == "placed" and a.filled_qty and a.filled_price:
-        apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today)
+    if filled:
         log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price)
         print("Added the fill to %s." % a.portfolio)
     elif a.status == "placed":
