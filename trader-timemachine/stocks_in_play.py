@@ -361,10 +361,11 @@ def _prior_stats(sym_sessions, all_dates_idx, cur_date, lookback):
 
 def _simulate_stock_trade(sym, sess, side, atr14, risk_budget, notional_cap, stop_mode,
                           stop_atr_frac, entry_mode, entry_cutoff_slot, flat_slot, slip_frac,
-                          or_bars=1, target_r=None):
+                          or_bars=1, target_r=None, first_entry_slot=None):
     """Simulate one Stock-in-Play ORB trade on sess with zero look-ahead.
     or_bars=1 -> 5m ORB (09:15-09:20, entries from slot 1);
-    or_bars=2 -> 10m ORB fallback when Yahoo .NS reports V=0 on slot 0 (entries from slot 2)."""
+    or_bars=2 -> 10m ORB fallback when Yahoo .NS reports V=0 on slot 0 (entries from slot 2).
+    first_entry_slot delays entries until the portfolio selection decision is known."""
     bars = sess["bars"]
     or_slice = bars[:or_bars]
     or_high = max(b["h"] for b in or_slice)
@@ -374,7 +375,8 @@ def _simulate_stock_trade(sym, sess, side, atr14, risk_budget, notional_cap, sto
     # Scan slots or_bars..entry_cutoff_slot for first breakout trigger
     entered_slot = None
     raw_entry = None
-    for k in range(or_bars, min(entry_cutoff_slot, flat_slot) + 1):
+    start_slot = max(or_bars, int(first_entry_slot or 0))
+    for k in range(start_slot, min(entry_cutoff_slot, flat_slot) + 1):
         b = bars[k]
         if entry_mode == "breakout":
             if side == "LONG" and b["h"] > trig_px:
@@ -569,6 +571,9 @@ def run_backtest(universe, capital=1000000.0, lookback=14, min_price=100.0, min_
         cands.sort(key=lambda x: (-x[0], x[1]))
         selected = cands[:int(max_positions)]
         total_candidates += len(selected)
+        # The ranking uses RVOL of every candidate, so in breakout mode no entry may
+        # fill before the latest opening-range bar used in that ranking has closed.
+        first_entry_slot = max((c[5] for c in cands), default=1) if entry_mode == "breakout" else None
 
         # 2. Equal-risk + leverage-capped sizing per selected Stock in Play
         per_pos_notional_cap = (day_start_eq * float(max_leverage)) / float(max(1, int(max_positions)))
@@ -580,6 +585,7 @@ def run_backtest(universe, capital=1000000.0, lookback=14, min_price=100.0, min_
                 sym, sess, side, atr14, risk_budget_per_trade, per_pos_notional_cap,
                 stop_mode, stop_atr_frac, entry_mode, entry_cutoff_slot, flat_slot,
                 slip_frac, or_bars=or_bars, target_r=target_r,
+                first_entry_slot=first_entry_slot,
             )
             if tr is not None:
                 tr["rvol"] = round(rvol, 2)

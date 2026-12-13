@@ -641,6 +641,20 @@ class HistoricalReplaySimulator(unittest.TestCase):
             self.assertEqual(len(stop_rules), 1)
             self.assertAlmostEqual(stop_rules[0]["price"], s3["metrics"]["trades"][0]["entry_price"], places=2)
 
+    def test_max_trades_per_day_zero_blocks_all_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw_dir = os.path.join(d, "raw")
+            bdir = os.path.join(d, "bundle")
+            _make_replay_fixture_dir(raw_dir)
+            replay.build_bundle(["RELIANCE"], bdir, days=5, offline_dir=raw_dir,
+                                now_utc=replay.parse_now("2026-12-11 16:00"))
+            summary = replay.run_replay(
+                bundle_dir=bdir, run_dir=os.path.join(d, "run"), speed=0.0, mode="auto",
+                target_rule="2R", skip_timemachine=True, quiet=True, max_trades_per_day=0,
+            )
+            self.assertEqual(summary["metrics"]["sessions_replayed"], 5)
+            self.assertEqual(summary["metrics"]["trades_entered"], 0)
+
 
 im = load("trader-timemachine", "index_momentum")
 
@@ -855,6 +869,24 @@ class StocksInPlaySleeveB(unittest.TestCase):
         self.assertLessEqual(actual_risk, 5000.0 + 1e-6)
         self.assertLessEqual(actual_notional, 500000.0 + 1e-6)
 
+    def test_breakout_entries_wait_for_slot1_rvol_when_ranking_mixes_or_widths(self):
+        univ = self._make_universe(15)
+        kw = dict(capital=1000000.0, lookback=14, min_price=100.0, min_adv=100000,
+                  min_atr_pct=1.0, min_rvol=1.4, max_positions=5, risk_pct=0.005,
+                  max_leverage=3.0, stop_mode="atr", stop_atr_frac=0.15, entry_mode="breakout",
+                  slippage_bps=0.0)
+        # Alone, BULL (5m ORB) breaks out during slot 1 (09:20-09:25).
+        alone = sip.run_backtest({"BULL": univ["BULL"], "QUIET": univ["QUIET"]}, **kw)
+        self.assertEqual([t["entered_at"] for t in alone["trades"]], ["09:25"])
+        # BEAR's slot-0 volume is missing, so its RVOL comes from slot 1 (known at 09:25).
+        # Ranking BULL against BEAR uses that volume, so BULL may not fill before 09:25.
+        for sess in univ["BEAR"].values():
+            sess["bars"][0]["v"] = 0
+        mixed = sip.run_backtest(univ, **kw)
+        entered = {t["symbol"]: t["entered_at"] for t in mixed["trades"]}
+        self.assertEqual(sorted(entered), ["BEAR", "BULL"])
+        self.assertTrue(all(v >= "09:30" for v in entered.values()), entered)
+
 
 val = load("trader-timemachine", "validate")
 
@@ -1040,6 +1072,29 @@ class Phase3WalkForwardAndData(unittest.TestCase):
                 rc_im = val.main(["walkforward", "--sleeve", "a", "--csv", empty_csv])
             self.assertEqual(rc_im, 2)
             self.assertIn("error:", err2.getvalue())
+
+    def test_missing_sibling_module_reports_clean_error_only_when_needed(self):
+        saved_dir, saved_mods = val.SKILL_DIR, dict(val._MODS)
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "bars.csv")
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write("timestamp,open,high,low,close,volume\n2026-12-11 09:15:00,1,2,0.5,1.5,10\n")
+            val.SKILL_DIR = d
+            val._MODS.clear()
+            try:
+                err = io.StringIO()
+                with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                    rc_wf = val.main(["walkforward", "--sleeve", "a", "--csv", src])
+                self.assertEqual(rc_wf, 2)
+                self.assertIn("error: missing module", err.getvalue())
+
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    rc_imp = val.main(["import-csv", "--in", src, "--out", os.path.join(d, "o.csv.gz")])
+                self.assertEqual(rc_imp, 0)
+            finally:
+                val.SKILL_DIR = saved_dir
+                val._MODS.clear()
+                val._MODS.update(saved_mods)
 
 
 mc = load("trader-timemachine", "momentum_core")

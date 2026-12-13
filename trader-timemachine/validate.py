@@ -1035,8 +1035,6 @@ def main(argv=None):
     if not a.cmd:
         ap.print_help()
         return 2
-    im = _load_sibling("index_momentum")
-    sip = _load_sibling("stocks_in_play")
     try:
         return {
             "import-csv": cmd_import_csv,
@@ -1045,7 +1043,14 @@ def main(argv=None):
             "merge-yahoo": cmd_merge_yahoo,
             "walkforward": cmd_walkforward,
         }[a.cmd](a)
-    except (ValError, im.IMError, sip.SIPError) as exc:
+    except Exception as exc:
+        # Siblings are loaded lazily by the commands that need them, so only
+        # their error types that were actually loaded can be raised here.
+        handled = (ValError,) + tuple(
+            getattr(mod, attr) for mod in _MODS.values()
+            for attr in ("IMError", "SIPError") if hasattr(mod, attr))
+        if not isinstance(exc, handled):
+            raise
         print("error: %s" % exc, file=sys.stderr)
         return 2
 

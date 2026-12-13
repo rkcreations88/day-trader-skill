@@ -1077,8 +1077,8 @@ def run_replay(bundle_dir, run_dir, config_path=None, days=None, dates=None, int
     no_after_t = _parse_hhmm(cfg.get("no_entries_after"), 15, 0)
     or_first_close = (datetime.datetime.combine(datetime.date(2026, 1, 1), OPEN_TIME)
                       + datetime.timedelta(minutes=or_minutes + (1 if interval == "1m" else 5))).time()
-    max_trades_day = int(cfg.get("max_trades_per_day", 3) or 3)
-    min_rr = float(cfg.get("min_reward_risk", 1.0) or 1.0)
+    max_trades_day = int(3 if cfg.get("max_trades_per_day") is None else cfg["max_trades_per_day"])
+    min_rr = float(1.0 if cfg.get("min_reward_risk") is None else cfg["min_reward_risk"])
 
     metrics = {
         "sessions_replayed": 0,
