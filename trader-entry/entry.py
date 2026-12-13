@@ -318,7 +318,8 @@ def parse_chart(text, sym):
             continue
         o, h, lo = at("open", i), at("high", i), at("low", i)
         bars.append({"t": int(t), "o": float(c if o is None else o), "h": float(c if h is None else h),
-                     "l": float(c if lo is None else lo), "c": float(c), "v": int(at("volume", i) or 0)})
+                     "l": float(c if lo is None else lo), "c": float(c), "v": int(at("volume", i) or 0),
+                     "hl_ok": (h is not None and lo is not None)})
     return {"symbol": normalize_symbol(meta.get("symbol") or sym), "meta": meta, "bars": bars,
             "prev_close": meta.get("previousClose") or meta.get("chartPreviousClose"),
             "data_time": meta.get("regularMarketTime")}
@@ -386,7 +387,16 @@ def read_config(path):
 
 
 def r2(x):
-    return None if x is None else round(float(x), 2) + 0.0
+    return None if x is None else round(float(x), 2)
+
+
+def _bar_hl_usable(b):
+    if not b.get("hl_ok", True):
+        return False
+    h, lo, c = b.get("h"), b.get("l"), b.get("c")
+    if h is None or lo is None or c is None:
+        return False
+    return lo <= h and lo <= c <= h + 0.0
 
 
 def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=None,
@@ -462,20 +472,37 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
         return res
 
     or_bars = [b for b in bars if b["slot"] < n_or]
-    avg_vol = (sum(b["v"] for b in or_bars) / float(len(or_bars))) if or_bars else None
-    if or_bars:
-        res["opening_range"] = {"high": r2(max(b["h"] for b in or_bars)), "low": r2(min(b["l"] for b in or_bars)),
-                                "minutes": or_minutes, "bars": len(or_bars), "of": n_or,
-                                "complete": local >= or_end, "avg_volume": int(round(avg_vol))}
+    usable_or = [b for b in or_bars if _bar_hl_usable(b)]
+    or_slots = {b["slot"] for b in or_bars}
+    missing_or = [s for s in range(n_or) if s not in or_slots]
+    bad_hl_or = [b["slot"] for b in or_bars if not _bar_hl_usable(b)]
+    or_complete = (local >= or_end) and not missing_or and not bad_hl_or
+    avg_vol = (sum(b["v"] for b in usable_or) / float(len(usable_or))) if or_complete and usable_or else None
+    if usable_or:
+        avg_disp = sum(b["v"] for b in usable_or) / float(len(usable_or))
+        res["opening_range"] = {"high": r2(max(b["h"] for b in usable_or)), "low": r2(min(b["l"] for b in usable_or)),
+                                "minutes": or_minutes, "bars": len(usable_or), "of": n_or,
+                                "complete": or_complete, "avg_volume": int(round(avg_disp))}
     if setup == "orb":
         if local < or_end:
             res.update(phase="forming", reason="%d of %d range bars closed; the range is set at %s" % (
-                len(or_bars), n_or, short(or_end)))
+                len(usable_or), n_or, short(or_end)))
             return res
         if not or_bars:
             res.update(status="no-data", phase="open", reason="Yahoo sent no bars for the opening range")
             return res
-        lvl = max(b["h"] for b in or_bars)
+        if missing_or or bad_hl_or:
+            miss_times = [hm(open_dt + datetime.timedelta(seconds=s * step)) for s in missing_or]
+            bad_times = [hm(open_dt + datetime.timedelta(seconds=s * step)) for s in bad_hl_or]
+            if missing_or:
+                gap_msg = "missing opening-range bar(s) at %s (%d of %d bars)" % (
+                    ", ".join(miss_times), len(or_bars), n_or)
+            else:
+                gap_msg = "missing usable high/low on opening-range bar(s) at %s" % ", ".join(bad_times)
+            res.update(status="no-data", phase="open",
+                       reason="incomplete opening range (%s); every range bar is required before triggering" % gap_msg)
+            return res
+        lvl = max(b["h"] for b in usable_or)
     else:
         lvl = float(level)
     res["level"] = r2(lvl)
@@ -539,15 +566,20 @@ def public(res):
 
 
 def entry_doc(res, now_utc):
-    """trader/entry.json, the contract shape (plus a plain-words reason)."""
+    """trader/entry.json, the contract shape (plus a plain-words reason and rule filters)."""
     t = res.get("trigger") or {}
     orr = res.get("opening_range")
-    return {"created_by": "trader-entry", "exchange": "NSE", "symbol": res["symbol"], "setup": res["setup"],
-            "side": "buy", "date": res["date"], "status": res["status"], "time": t.get("time"),
-            "bar_start": t.get("bar_start"), "bar_index": t.get("bar_index"), "price": t.get("price"),
-            "level": res.get("level"), "interval": res["interval"],
-            "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
-            "source": "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
+    doc = {"created_by": "trader-entry", "exchange": "NSE", "symbol": res["symbol"], "setup": res["setup"],
+           "side": "buy", "date": res["date"], "status": res["status"], "time": t.get("time"),
+           "bar_start": t.get("bar_start"), "bar_index": t.get("bar_index"), "price": t.get("price"),
+           "level": res.get("level"), "interval": res["interval"],
+           "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
+           "no_entries_before": res.get("no_entries_before"),
+           "no_entries_after": res.get("no_entries_after"),
+           "source": "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
+    if res.get("min_volume_x") is not None:
+        doc["min_volume_x"] = res["min_volume_x"]
+    return doc
 
 
 def write_json(path, doc):

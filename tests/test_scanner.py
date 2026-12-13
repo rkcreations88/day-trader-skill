@@ -193,6 +193,25 @@ class NseOrbAndDaily(unittest.TestCase):
         self.assertEqual(counts_cap["confirmed"], 1)
         self.assertEqual(counts_cap["unconfirmed"], 1)
 
+        # Spark omits per-bar volume: inflated afternoon regularMarketVolume must not pass or steal max_confirm
+        thin_spark = {
+            "t": stage1["RELIANCE"]["t"],
+            "c": [100.0, 100.2, 100.4, 100.1, 100.3, 100.5, 100.6, 100.7, 105.0, 105.5],
+            "o": None, "h": None, "l": None, "v": None,
+            "meta": {"regularMarketPrice": 105.5, "regularMarketVolume": 99000000},  # huge afternoon snapshot
+        }
+        thin_v8 = bars_series("2026-12-11",
+                              [100.0, 100.2, 100.4, 100.1, 100.3, 100.5, 100.6, 100.7, 105.0, 105.5],
+                              vol=500)  # only 4,500 shares through 10:00 (< min_volume 100,000)
+        s1_mix = {"THIN": thin_spark, "RELIANCE": stage1["RELIANCE"]}
+        hits_liq, counts_liq, _ = scan.scan_orb(
+            s1_mix, ["THIN", "RELIANCE"], day, cutoff, 15, 20.0, 100000,
+            confirm=lambda sym: thin_v8 if sym == "THIN" else v8_rel["RELIANCE"],
+            max_confirm=1,
+        )
+        self.assertEqual([h["symbol"] for h in hits_liq], ["RELIANCE"])
+        self.assertEqual(counts_liq["illiquid"], 1)
+
     def test_missing_bar_unusable_and_live_tick_dropped(self):
         # Drop the 09:20 bar -> unusable
         s = bars_series("2026-12-11", [1278.0, 1280.0, 1282.0, 1286.0])

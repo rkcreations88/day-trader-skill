@@ -39,7 +39,7 @@ def run(argv):
 class ExplicitYesAndConfig(unittest.TestCase):
     def test_explicit_yes_rules(self):
         o = sample_order()
-        for r in ("yes", "Yes.", "YES", "y", "yes 40 RELIANCE", "yes 1278"):
+        for r in ("yes", "Yes.", "YES", "y", "yes 34 RELIANCE", "yes 1278"):
             self.assertTrue(ticket.parse_yes(r, o, ["RELIANCE", "TCS"])[0], r)
         for r in ("", "sure", "ok", "yes to all", "yes TCS", "yes 50 RELIANCE", "yes?", "no", "yes, wait"):
             self.assertFalse(ticket.parse_yes(r, o, ["RELIANCE", "TCS"])[0], r)
@@ -47,17 +47,19 @@ class ExplicitYesAndConfig(unittest.TestCase):
     def test_max_loss_uses_the_sl_limit_not_the_trigger(self):
         o = sample_order()
         sl = o["stop_loss"]
+        self.assertEqual(o["quantity"], 34)
         self.assertEqual((sl["order_type"], sl["trigger_price"]), ("SL", 1278.0))
         self.assertLess(sl["price"], 1278.0)
         gross, net, stop = ticket.max_loss(o)
         self.assertEqual(stop, 1278.0)
-        self.assertEqual(gross, round(40 * (1285.5 - sl["price"]), 2))
-        self.assertGreater(gross, o["plan"]["max_loss"])
+        self.assertEqual(gross, round(34 * (1285.5 - sl["price"]), 2))
+        self.assertEqual(gross, o["plan"]["max_loss"])
+        self.assertLessEqual(gross, 300.0)
         self.assertGreater(net, gross)
         self.assertIn("if the SL fills at its", ticket.plain(o))
-        # an SL-M leg has no limit: the trigger is the reference
+        # an SL-M leg has no limit: the trigger is the reference (34 x 7.50 = 255.0)
         slm = dict(o, stop_loss=dict(sl, order_type="SL-M"))
-        self.assertEqual(ticket.max_loss(slm)[0], 300.0)
+        self.assertEqual(ticket.max_loss(slm)[0], 255.0)
 
     def test_flatten_sells_only_the_matching_product_and_ignores_another_symbols_plan(self):
         with tempfile.TemporaryDirectory() as d:
@@ -125,7 +127,7 @@ class PaperAndLiveFlow(unittest.TestCase):
         code, text, _ = run(self.args("show", "--index", "1"))
         self.assertEqual(code, 0)
         self.assertIn("LOCAL PAPER LEDGER", text)
-        self.assertIn("BUY 40 NSE:RELIANCE (MIS)", text)
+        self.assertIn("BUY 34 NSE:RELIANCE (MIS)", text)
         self.assertIn("est. round-trip charges", text)
         self.assertIn("DO NOT call live Kite" if "DO NOT" in text else "live Kite MCP tools will NOT be called", text)
 
@@ -137,14 +139,14 @@ class PaperAndLiveFlow(unittest.TestCase):
 
         # Record simulated paper fill
         code, text, _ = run(self.args("result", "--index", "1", "--status", "placed",
-                                      "--filled-qty", "40", "--filled-price", "1285.50",
+                                      "--filled-qty", "34", "--filled-price", "1285.50",
                                       "--portfolio", self.pf, now="2026-12-11 10:01"))
         self.assertEqual(code, 0)
         with open(self.pf, encoding="utf-8") as fh:
             pf = json.load(fh)
         self.assertEqual(pf["currency"], "INR")
-        self.assertEqual(pf["cash"], 48580.0)
-        self.assertEqual(pf["positions"][0]["shares"], 40)
+        self.assertEqual(pf["cash"], 56293.0)
+        self.assertEqual(pf["positions"][0]["shares"], 34)
 
         # Flatten before 15:15 IST
         late = "2026-12-11 15:15"
@@ -153,14 +155,14 @@ class PaperAndLiveFlow(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("Cancel any open SL or Target SELL orders", text)
         self.assertEqual(self.run_risk(now=late), 0)
-        self.assertEqual(run(self.args("approve", "--index", "1", "--reply", "yes sell 40 RELIANCE", now=late))[0], 0)
+        self.assertEqual(run(self.args("approve", "--index", "1", "--reply", "yes sell 34 RELIANCE", now=late))[0], 0)
         self.assertEqual(run(self.args("result", "--index", "1", "--status", "placed",
-                                       "--filled-qty", "40", "--filled-price", "1293.00",
+                                       "--filled-qty", "34", "--filled-price", "1293.00",
                                        "--portfolio", self.pf, now="2026-12-11 15:16"))[0], 0)
         with open(self.pf, encoding="utf-8") as fh:
             pf2 = json.load(fh)
         self.assertEqual(pf2["positions"], [])
-        self.assertEqual(pf2["cash"], 100300.0)
+        self.assertEqual(pf2["cash"], 100255.0)
 
     def test_live_kite_mode_prints_place_order_json(self):
         with open(self.cfg, encoding="utf-8") as fh:
@@ -239,9 +241,56 @@ class PaperAndLiveFlow(unittest.TestCase):
         self.assertEqual(rc_bad, 1)
         self.assertIn("whole shares", err_bad)
         rc_ok, _, err_ok = run(self.args("result", "--index", "1", "--status", "placed",
-                                         "--filled-qty", "40", "--filled-price", "1285.50",
+                                         "--filled-qty", "34", "--filled-price", "1285.50",
                                          "--portfolio", self.pf))
         self.assertEqual(rc_ok, 0, err_ok)
+
+    def test_risk_pass_bound_to_mode_config_freshness_window_plan_and_account(self):
+        # 1. Changing plan.stop invalidates fingerprint (plan-only stop order)
+        o_plan = dict(sample_order())
+        o_plan.pop("stop_loss", None)
+        with open(self.orders, "w", encoding="utf-8") as fh:
+            json.dump({"orders": [o_plan]}, fh)
+        self.assertEqual(self.run_risk(now="2026-12-11 14:55"), 0)
+        o_plan_wider = dict(o_plan, plan=dict(o_plan["plan"], stop=1200.0))
+        with open(self.orders, "w", encoding="utf-8") as fh:
+            json.dump({"orders": [o_plan_wider]}, fh)
+        rc_pl, out_pl, _ = run(self.args("show", "--index", "1", now="2026-12-11 14:56"))
+        self.assertEqual(rc_pl, 1)
+        self.assertIn("NOT READY", out_pl)
+
+        # Restore order; verify paper PASS cannot be reused in LIVE mode
+        with open(self.orders, "w", encoding="utf-8") as fh:
+            json.dump({"orders": [o_plan]}, fh)
+        self.assertEqual(run(self.args("show", "--index", "1", now="2026-12-11 14:56"))[0], 0)
+        with open(self.cfg, encoding="utf-8") as fh:
+            c = json.load(fh)
+        c["paper"] = False
+        with open(self.cfg, "w", encoding="utf-8") as fh:
+            json.dump(c, fh)
+        rc_mode, out_mode, _ = run(self.args("show", "--index", "1", now="2026-12-11 14:56"))
+        self.assertEqual(rc_mode, 1)
+        self.assertIn("paper mode, but config is now LIVE", out_mode)
+
+        # Restore paper=True; verify risk PASS expires past no_entries_after (15:01 IST, even <15m after 14:55)
+        c["paper"] = True
+        with open(self.cfg, "w", encoding="utf-8") as fh:
+            json.dump(c, fh)
+        rc_win, out_win, _ = run(self.args("show", "--index", "1", now="2026-12-11 15:01"))
+        self.assertEqual(rc_win, 1)
+        self.assertIn("entry window closed", out_win)
+
+        # Risk PASS older than 15 minutes rejected even inside entry window
+        self.assertEqual(self.run_risk(now="2026-12-11 10:00"), 0)
+        rc_stale, out_stale, _ = run(self.args("show", "--index", "1", now="2026-12-11 10:20"))
+        self.assertEqual(rc_stale, 1)
+        self.assertIn("minutes old", out_stale)
+
+        # Portfolio mutation after risk check invalidates readiness until check.py runs again
+        ticket.apply_fill(self.pf, {"budget": 100000}, "TCS", "BUY", 10, 4000.0, TODAY, "MIS")
+        rc_pf, out_pf, _ = run(self.args("show", "--index", "1", now="2026-12-11 10:05"))
+        self.assertEqual(rc_pf, 1)
+        self.assertIn("portfolio state changed", out_pf)
 
 
 if __name__ == "__main__":

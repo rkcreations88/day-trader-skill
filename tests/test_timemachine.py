@@ -158,6 +158,45 @@ class NseTimeMachine(unittest.TestCase):
         v1 = tm.verdict({"p_target": 0.50, "p_stop": 0.50, "p_neither": 0.0, "r_at_target": 1.0})
         self.assertIn("coin flip", v1)
 
+        # 8% target, 2% stop, 90% timeout, avg -0.20R must NOT claim "Strongly toward the target"
+        v_neg = tm.verdict({"p_target": 0.08, "p_stop": 0.02, "p_neither": 0.90,
+                            "avg_R": -0.20, "r_at_target": 1.0, "until": "15:15"})
+        self.assertIn("Negative expectancy across all replays", v_neg)
+        self.assertIn("conditional", v_neg)
+        self.assertNotIn("Strongly toward the target", v_neg)
+        self.assertNotIn("Leans toward the target", v_neg)
+
+    def test_history_enforces_entry_window_volume_filter_and_gap_non_fill(self):
+        # Late breakout at 15:10 (slot 70) is ignored under default 15:00 cutoff even when --until is 15:15
+        bars_late = [{"o": 100.0, "h": 101.0, "l": 99.0, "c": 100.0, "v": 1000} for _ in range(75)]
+        bars_late[70] = {"o": 100.5, "h": 103.0, "l": 100.0, "c": 102.0, "v": 5000}
+        rule = {"or_minutes": 15, "stop_rule": "or_mid", "target_r": 1.0,
+                "no_entries_before": "09:30", "no_entries_after": "15:00", "min_volume_x": 1.5}
+        h_late = tm.history_replay([("2026-12-10", bars_late)], rule, 71)
+        self.assertEqual(h_late["triggered"], 0)
+
+        # Thin-volume breakout at 09:35 (slot 3, 0.8x range avg) is rejected when min_volume_x=1.5
+        bars_thin = [{"o": 100.0, "h": 101.0, "l": 99.0, "c": 100.0, "v": 1000} for _ in range(75)]
+        bars_thin[3] = {"o": 100.5, "h": 103.0, "l": 100.0, "c": 102.0, "v": 800}
+        self.assertEqual(tm.history_replay([("2026-12-10", bars_thin)], rule, 71)["triggered"], 0)
+
+        # Bar gapping and staying below SL limit leaves stop unfilled until flatten (realizes -5R, not -1R)
+        bars_gap = [{"o": 100.0, "h": 101.0, "l": 99.0, "c": 100.0, "v": 1000} for _ in range(75)]
+        bars_gap[3] = {"o": 100.5, "h": 110.5, "l": 100.0, "c": 110.0, "v": 2000}  # entry=110, or_mid stop=100, risk=10
+        for j in range(4, 72):
+            bars_gap[j] = {"o": 60.0, "h": 62.0, "l": 58.0, "c": 60.0, "v": 1000}  # well below SL limit 99.90
+        h_gap = tm.history_replay([("2026-12-10", bars_gap)], rule, 71)
+        self.assertEqual((h_gap["triggered"], h_gap["stop"], h_gap["stop_unfilled"]), (1, 1, 1))
+        self.assertEqual(h_gap["trades"][0]["R"], -5.0)
+
+        # Simulate also prices unfilled gap past SL limit at flatten close (-5R) instead of -1R
+        pool = [[(1.0, 1.0, 1.0, 1.0)] for _ in range(75)]
+        pool[4] = [(0.5, 0.52, 0.48, 0.5)]  # 1000 -> 500, well below stop 990 / SL limit 989, then flat at 500
+        mc_gap = tm.simulate(pool, 1000.0, 990.0, 1010.0, 3, 10, replays=50, seed=1, window=0)
+        self.assertEqual(mc_gap["p_stop"], 1.0)
+        self.assertEqual(mc_gap["p_stop_unfilled"], 1.0)
+        self.assertLess(mc_gap["avg_R"], -40.0)
+
     def test_network_429_retry_and_query1_fallback(self):
         saved = (tm._get, tm._sleep)
         try:

@@ -43,6 +43,36 @@ KITE_FIELDS = (
     "product", "order_type", "validity", "price", "trigger_price",
     "disclosed_quantity", "tag",
 )
+PLAN_RISK_FIELDS = ("entry", "stop", "target")
+RISK_DEFAULTS = {
+    "budget": None, "cash_buffer_pct": 10, "max_position_pct": 75, "max_order_inr": 75000,
+    "min_order_inr": 500, "max_loss_per_trade_inr": 1000, "max_daily_loss_inr": 3000,
+    "max_trades_per_day": 3, "max_orders_per_day": 10, "min_reward_risk": 1.0,
+    "require_stop": True, "no_entries_before": "09:30", "no_entries_after": "15:00",
+    "flat_by": "15:15", "exchange": "NSE", "product": "MIS", "fractional": False,
+    "broker": "kite", "paper": True, "blocked": [], "allow_options": False,
+    "allow_margin": False, "allow_short": False,
+}
+NSE_HOLIDAYS = {
+    "2026-01-26": "Republic Day", "2026-03-03": "Holi", "2026-03-26": "Shri Ram Navami",
+    "2026-03-31": "Shri Mahavir Jayanti", "2026-04-03": "Good Friday",
+    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti", "2026-05-01": "Maharashtra Day",
+    "2026-05-28": "Bakri Id", "2026-06-26": "Muharram", "2026-09-14": "Ganesh Chaturthi",
+    "2026-10-02": "Mahatma Gandhi Jayanti", "2026-10-20": "Dussehra",
+    "2026-11-10": "Diwali Balipratipada", "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
+    "2026-12-25": "Christmas", "2027-01-26": "Republic Day",
+    "2027-03-10": "Id-Ul-Fitr (provisional)", "2027-03-22": "Holi",
+    "2027-03-26": "Good Friday", "2027-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2027-04-15": "Shri Ram Navami (provisional)", "2027-04-19": "Shri Mahavir Jayanti (provisional)",
+    "2027-05-17": "Bakri Id (provisional)", "2027-06-15": "Muharram (provisional)",
+    "2027-09-03": "Ganesh Chaturthi (provisional)", "2027-10-11": "Dussehra (provisional)",
+    "2027-10-29": "Diwali Laxmi Pujan (Muhurat session only)",
+    "2027-11-15": "Prakash Gurpurb Sri Guru Nanak Dev (provisional)",
+}
+RISK_MAX_AGE_MINUTES = 15
+HHMM_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+OPEN_TIME = datetime.time(9, 15)
+CLOSE_TIME = datetime.time(15, 30)
 VALIDITY_WORDS = {"DAY": "good for today", "IOC": "immediate or cancel", "TTL": "time to live"}
 YES_WORDS = ("yes", "y")
 BATCH_WORDS = {"all", "every", "everything", "rest", "remaining", "them", "both", "batch", "each"}
@@ -127,13 +157,36 @@ def rec_day(rec):
 
 # ---------------------------------------------------------------- the order
 
+def _norm_fp_val(k, v):
+    if isinstance(v, bool):
+        return v
+    if k in ("quantity", "disclosed_quantity"):
+        f = _f(v)
+        return int(round(f)) if f is not None and abs(f - round(f)) <= 1e-9 else v
+    if k in ("price", "trigger_price", "entry", "stop", "target"):
+        f = _f(v)
+        return round(f, 4) if f is not None else v
+    if k in ("exchange", "transaction_type", "product", "order_type", "validity"):
+        return str(v).strip().upper()
+    if k == "variety":
+        return str(v).strip().lower()
+    if k == "tradingsymbol":
+        return normalize_symbol(str(v))
+    return v
+
+
 def fingerprint(order):
-    """Same function as trader-risk/check.py: identifies the exact NSE/Kite order."""
-    core = {k: order[k] for k in KITE_FIELDS if k in order and order[k] is not None}
+    """Same function as trader-risk/check.py: identifies the exact NSE/Kite order + risk plan."""
+    core = {k: _norm_fp_val(k, order[k]) for k in KITE_FIELDS if k in order and order[k] is not None}
     for extra in ("stop_loss", "take_profit"):
         if isinstance(order.get(extra), dict):
-            core[extra] = {k: order[extra][k] for k in KITE_FIELDS
+            core[extra] = {k: _norm_fp_val(k, order[extra][k]) for k in KITE_FIELDS
                            if k in order[extra] and order[extra][k] is not None}
+    if isinstance(order.get("plan"), dict):
+        p = {k: _norm_fp_val(k, order["plan"][k]) for k in PLAN_RISK_FIELDS
+             if k in order["plan"] and order["plan"][k] is not None}
+        if p:
+            core["plan"] = p
     blob = json.dumps(core, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
@@ -339,6 +392,118 @@ def parse_yes(reply, order, batch_symbols=()):
 
 # ---------------------------------------------------------------- state
 
+def _parse_utc_stamp(text):
+    if not text:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(str(text).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = (dt - dt.utcoffset()).replace(tzinfo=None)
+    return dt
+
+
+def _norm_cfg_value(k, v):
+    if k == "blocked":
+        return sorted({normalize_symbol(str(x)) for x in (v or []) if normalize_symbol(str(x))})
+    if k in ("paper", "require_stop", "fractional", "allow_options", "allow_margin", "allow_short"):
+        return bool(v)
+    if k in ("exchange", "product"):
+        return str(v or "").strip().upper()
+    if k == "broker":
+        return str(v or "").strip().lower()
+    if k in ("no_entries_before", "no_entries_after", "flat_by"):
+        return str(v).strip() if v not in (None, "", False) else None
+    if v is not None:
+        f = _f(v)
+        return round(f, 4) if f is not None else v
+    return None
+
+
+def config_fingerprint(cfg):
+    c = dict(RISK_DEFAULTS)
+    c.update(cfg or {})
+    snap = {k: _norm_cfg_value(k, c.get(k)) for k in sorted(RISK_DEFAULTS)}
+    blob = json.dumps(snap, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def portfolio_fingerprint(portfolio, default_exch="NSE"):
+    if portfolio is None:
+        return "none"
+    cash = round(_f(portfolio.get("cash")) or 0.0, 2)
+    rows = []
+    for p in portfolio.get("positions", []) or []:
+        t = normalize_symbol(str(p.get("tradingsymbol") or p.get("ticker") or p.get("symbol") or ""))
+        if not t:
+            continue
+        ex = str(p.get("exchange") or default_exch or "NSE").strip().upper()
+        lots = p.get("lots") or []
+        if lots:
+            for l in lots:
+                pr = str(l.get("product") or p.get("product") or "").strip().upper() or None
+                rows.append((ex, t, pr, round(_f(l.get("shares")) or 0.0, 6), round(_f(l.get("cost")) or 0.0, 2)))
+        else:
+            pr = str(p.get("product") or "").strip().upper() or None
+            sh = _f(p.get("shares", p.get("qty", p.get("quantity")))) or 0.0
+            rows.append((ex, t, pr, round(sh, 6), 0.0))
+    rows.sort(key=lambda r: (r[0], r[1], r[2] or "", r[3], r[4]))
+    blob = json.dumps({"cash": cash, "rows": rows}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def executions_fingerprint(state, today):
+    rows = []
+    for rec in (state or {}).get("orders", []) or []:
+        if rec.get("status") in ("placed", "filled") and rec_day(rec) == today:
+            rows.append((
+                str(rec.get("status") or ""),
+                normalize_symbol(str(rec.get("symbol") or rec.get("tradingsymbol") or "")),
+                str(rec.get("side") or rec.get("transaction_type") or "").strip().upper(),
+                round(_f(rec.get("qty") if rec.get("qty") is not None else rec.get("quantity")) or 0.0, 6),
+                round(_f(rec.get("price")) or 0.0, 4),
+                str(rec.get("fingerprint") or ""),
+                str(rec.get("at") or ""),
+            ))
+    blob = json.dumps(rows, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _hhmm_time(val):
+    if val in (None, "", False):
+        return None
+    m = HHMM_RE.match(str(val).strip())
+    return datetime.time(int(m.group(1)), int(m.group(2))) if m else None
+
+
+def _entry_window_error(now_utc, cfg):
+    c = dict(RISK_DEFAULTS)
+    c.update(cfg or {})
+    before = _hhmm_time(c.get("no_entries_before"))
+    after = _hhmm_time(c.get("no_entries_after"))
+    if before is None and after is None:
+        return None
+    now_ist = to_ist(now_utc)
+    d = now_ist.date()
+    t = now_ist.time().replace(second=0, microsecond=0)
+    if d.weekday() >= 5:
+        return "NSE is closed (weekend)"
+    hol = NSE_HOLIDAYS.get(d.isoformat())
+    if hol:
+        return "NSE holiday (%s)" % hol
+    if t < OPEN_TIME or now_ist.time() >= CLOSE_TIME:
+        return "NSE is closed (%s IST)" % t.strftime("%H:%M")
+    if before is not None and t < before:
+        return "before no_entries_before %s IST (it is %s)" % (before.strftime("%H:%M"), t.strftime("%H:%M"))
+    if after is not None and t > after:
+        return "past no_entries_after %s IST (it is %s)" % (after.strftime("%H:%M"), t.strftime("%H:%M"))
+    flat = _hhmm_time(c.get("flat_by"))
+    if flat is not None and t >= flat:
+        return "at or past flat_by %s IST (it is %s)" % (flat.strftime("%H:%M"), t.strftime("%H:%M"))
+    return None
+
+
 def load_state(path):
     return read_json(path, "broker state", required=False) or {"orders": []}
 
@@ -352,21 +517,64 @@ def latest(state, fp, today):
     return found
 
 
-def risk_verdict(risk, fp, today):
+def risk_verdict(risk, fp, today, cfg=None, now=None, state=None, portfolio=None, full_cfg_match=False):
     if not risk:
         return None, "trader-risk has not checked these orders (run check.py)"
     if risk.get("date") != today:
         return None, "the risk check is from %s, not today; run check.py again" % risk.get("date")
+    if cfg is not None:
+        risk_paper = bool(risk.get("paper", True))
+        cur_paper = bool(cfg.get("paper", True))
+        if risk_paper != cur_paper:
+            return None, ("the risk check ran in %s mode, but config is now %s; run check.py again"
+                          % ("paper" if risk_paper else "LIVE", "paper" if cur_paper else "LIVE"))
+        if full_cfg_match and risk.get("config_fingerprint"):
+            if config_fingerprint(cfg) != risk["config_fingerprint"]:
+                return None, "config changed since the last risk check; run check.py again"
+        elif isinstance(risk.get("config"), dict):
+            for k, v in cfg.items():
+                if k in RISK_DEFAULTS and _norm_cfg_value(k, v) != risk["config"].get(k):
+                    return None, "config (%s) changed since the last risk check; run check.py again" % k
+    if now is not None:
+        checked_at = _parse_utc_stamp(risk.get("checked_at"))
+        if checked_at is None and risk.get("now_ist"):
+            try:
+                checked_at = ist_to_utc(datetime.datetime.fromisoformat(str(risk["now_ist"]).strip()))
+            except ValueError:
+                checked_at = None
+        if checked_at is not None:
+            age_s = (now - checked_at).total_seconds()
+            if age_s < -60:
+                return None, "the risk check timestamp is ahead of --now; run check.py again"
+            if age_s > RISK_MAX_AGE_MINUTES * 60:
+                return None, ("the risk check is %d minutes old (over %d min); run check.py again"
+                              % (int(age_s // 60), RISK_MAX_AGE_MINUTES))
+    if state is not None and risk.get("executions_fingerprint"):
+        if executions_fingerprint(state, today) != risk["executions_fingerprint"]:
+            return None, "broker fills/placements changed since the last risk check; run check.py again"
+    if portfolio is not False and risk.get("portfolio_fingerprint") is not None and portfolio is not None:
+        exch = str((cfg or {}).get("exchange") or "NSE")
+        if portfolio_fingerprint(portfolio[0], exch) != risk["portfolio_fingerprint"]:
+            return None, "portfolio state changed since the last risk check; run check.py again"
+    rv = None
     for r in risk.get("results", []):
         if r.get("fingerprint") == fp:
-            return r, None
-    return None, "this exact order was not in the last risk check (it changed or is new); run check.py again"
+            rv = r
+            break
+    if rv is None:
+        return None, "this exact order was not in the last risk check (it changed or is new); run check.py again"
+    if now is not None and rv.get("verdict") == "PASS" and rv.get("kind") == "entry":
+        win_err = _entry_window_error(now, cfg or risk.get("config") or {})
+        if win_err:
+            return None, "entry window closed since the risk check (%s); run check.py again" % win_err
+    return rv, None
 
 
-def status_of(order, risk, state, today):
+def status_of(order, risk, state, today, cfg=None, now=None, portfolio=None, full_cfg_match=False):
     """(ready, label, risk_result)"""
     fp = fingerprint(order)
-    rv, why = risk_verdict(risk, fp, today)
+    rv, why = risk_verdict(risk, fp, today, cfg=cfg, now=now, state=state, portfolio=portfolio,
+                           full_cfg_match=full_cfg_match)
     if rv is None:
         return False, "NOT READY: " + why, None
     if rv.get("verdict") != "PASS":
@@ -388,8 +596,9 @@ def kind_of(order, rv):
 
 # ---------------------------------------------------------------- rendering
 
-def render(order, idx, total, cfg, risk, state, today):
-    ready, label, rv = status_of(order, risk, state, today)
+def render(order, idx, total, cfg, risk, state, today, now=None, portfolio=None, full_cfg_match=False):
+    ready, label, rv = status_of(order, risk, state, today, cfg=cfg, now=now, portfolio=portfolio,
+                                 full_cfg_match=full_cfg_match)
     broker = str(cfg.get("broker", "kite")).lower()
     paper = bool(cfg.get("paper", True))
     acct = "LOCAL PAPER LEDGER (simulated)" if paper else "LIVE ACCOUNT, REAL MONEY"
@@ -422,8 +631,9 @@ def render(order, idx, total, cfg, risk, state, today):
     return "\n".join(lines), ready
 
 
-def ticket_json(order, idx, cfg, risk, state, today):
-    ready, label, rv = status_of(order, risk, state, today)
+def ticket_json(order, idx, cfg, risk, state, today, now=None, portfolio=None, full_cfg_match=False):
+    ready, label, rv = status_of(order, risk, state, today, cfg=cfg, now=now, portfolio=portfolio,
+                                 full_cfg_match=full_cfg_match)
     gross, net, stop = max_loss(order)
     return {
         "index": idx, "ready": ready, "status": label, "plain": plain(order),
@@ -544,7 +754,12 @@ def _load(a):
     risk = read_json(a.risk, "risk check", required=False)
     state = load_state(a.state)
     now, today = _clock(a)
-    return orders, cfg, risk, state, today, now
+    pf_box = None
+    pf_arg = getattr(a, "portfolio", None)
+    pf_path = pf_arg or ((risk or {}).get("portfolio_path") if isinstance(risk, dict) else None)
+    if pf_path:
+        pf_box = (read_json(pf_path, "portfolio", required=False),)
+    return orders, cfg, risk, state, today, now, pf_box
 
 
 def _pick(orders, index):
@@ -556,15 +771,17 @@ def _pick(orders, index):
 
 
 def cmd_show(a):
-    orders, cfg, risk, state, today, now = _load(a)
+    orders, cfg, risk, state, today, now, pf_box = _load(a)
     picks = [(a.index, _pick(orders, a.index))] if a.index else list(enumerate(orders, 1))
     if a.json:
-        out = [ticket_json(o, i, cfg, risk, state, today) for i, o in picks]
+        out = [ticket_json(o, i, cfg, risk, state, today, now=now, portfolio=pf_box, full_cfg_match=True)
+               for i, o in picks]
         print(json.dumps(out[0] if a.index else out, indent=2))
         return 0 if any(t["ready"] for t in out) else 1
     blocks, any_ready = [], False
     for i, o in picks:
-        text, ready = render(o, i, len(orders), cfg, risk, state, today)
+        text, ready = render(o, i, len(orders), cfg, risk, state, today, now=now, portfolio=pf_box,
+                             full_cfg_match=True)
         blocks.append(text)
         any_ready = any_ready or ready
     print("\n\n".join(blocks))
@@ -574,9 +791,10 @@ def cmd_show(a):
 
 
 def cmd_approve(a):
-    orders, cfg, risk, state, today, now = _load(a)
+    orders, cfg, risk, state, today, now, pf_box = _load(a)
     order = _pick(orders, a.index)
-    ready, label, rv = status_of(order, risk, state, today)
+    ready, label, rv = status_of(order, risk, state, today, cfg=cfg, now=now, portfolio=pf_box,
+                                 full_cfg_match=True)
     if not ready:
         raise TicketError("order %d is not ready: %s" % (a.index, label))
     ok, why = parse_yes(a.reply, order, [order_symbol(o) for o in orders])
@@ -616,7 +834,7 @@ def cmd_approve(a):
 
 
 def cmd_decline(a):
-    orders, cfg, risk, state, today, now = _load(a)
+    orders, cfg, risk, state, today, now, _ = _load(a)
     order = _pick(orders, a.index)
     sym = order_symbol(order)
     rec = {"at": ist_iso(now), "date": today, "index": a.index, "fingerprint": fingerprint(order),
@@ -629,7 +847,7 @@ def cmd_decline(a):
 
 
 def cmd_result(a):
-    orders, cfg, risk, state, today, now = _load(a)
+    orders, cfg, risk, state, today, now, _ = _load(a)
     order = _pick(orders, a.index)
     fp = fingerprint(order)
     rec = latest(state, fp, today)
@@ -788,10 +1006,12 @@ def main(argv=None):
 
     p = sub.add_parser("show", help="render the NSE order tickets")
     common(p)
+    p.add_argument("--portfolio", help="portfolio file to verify unchanged since risk check")
     p.add_argument("--index", type=int)
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("approve", help="record the user's explicit yes for one order")
     common(p)
+    p.add_argument("--portfolio", help="portfolio file to verify unchanged since risk check")
     p.add_argument("--index", type=int, required=True)
     p.add_argument("--reply", required=True, help="the user's reply, word for word")
     p = sub.add_parser("decline", help="record a no")

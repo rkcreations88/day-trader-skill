@@ -36,8 +36,11 @@ What blocks an entry (on top):
   daily limit   max_orders_per_day orders already placed today
   stop          no stop while "require_stop": true (stop_loss.trigger_price or
                 plan.stop); stop on the wrong side of entry
-  loss          qty x (entry - stop) over max_loss_per_trade_inr (measured from
-                LIMIT price, else higher of plan entry and fresh <15m price)
+  loss          qty x (entry - worst_stop) over max_loss_per_trade_inr, using
+                the SL limit price on stop-limit legs (conditional on fill; a
+                gap or circuit lock past the SL limit leaves the stop unfilled)
+  price         MARKET entry with only a stale (>15m) or missing quote and no
+                same-day plan entry (stale quotes are allowed on exits only)
   reward:risk   gross (target - entry) / (entry - stop) under min_reward_risk
   daily loss    sum of today's entry max losses + this one over max_daily_loss_inr
   trades        max_trades_per_day entries already placed today
@@ -93,6 +96,7 @@ KITE_FIELDS = (
     "product", "order_type", "validity", "price", "trigger_price",
     "disclosed_quantity", "tag",
 )
+PLAN_RISK_FIELDS = ("entry", "stop", "target")
 EXCHANGES = {"NSE", "BSE"}
 PRODUCTS = {"MIS", "CNC", "NRML"}
 ORDER_TYPES = {"MARKET", "LIMIT", "SL", "SL-M"}
@@ -274,14 +278,107 @@ def read_json(path, what, required=True):
         raise RiskError("%s is not valid JSON: %s" % (path, e))
 
 
+def _norm_fp_val(k, v):
+    if isinstance(v, bool):
+        return v
+    if k in ("quantity", "disclosed_quantity"):
+        f = _f(v)
+        return int(round(f)) if f is not None and abs(f - round(f)) <= 1e-9 else v
+    if k in ("price", "trigger_price", "entry", "stop", "target"):
+        f = _f(v)
+        return round(f, 4) if f is not None else v
+    if k in ("exchange", "transaction_type", "product", "order_type", "validity"):
+        return str(v).strip().upper()
+    if k == "variety":
+        return str(v).strip().lower()
+    if k == "tradingsymbol":
+        return normalize_symbol(str(v))
+    return v
+
+
 def fingerprint(order):
-    """Exact fingerprint shared with trader-broker/ticket.py."""
-    core = {k: order[k] for k in KITE_FIELDS if k in order and order[k] is not None}
+    """Exact fingerprint shared with trader-broker/ticket.py (incl. risk-relevant plan fields)."""
+    core = {k: _norm_fp_val(k, order[k]) for k in KITE_FIELDS if k in order and order[k] is not None}
     for extra in ("stop_loss", "take_profit"):
         if isinstance(order.get(extra), dict):
-            core[extra] = {k: order[extra][k] for k in KITE_FIELDS
+            core[extra] = {k: _norm_fp_val(k, order[extra][k]) for k in KITE_FIELDS
                            if k in order[extra] and order[extra][k] is not None}
+    if isinstance(order.get("plan"), dict):
+        p = {k: _norm_fp_val(k, order["plan"][k]) for k in PLAN_RISK_FIELDS
+             if k in order["plan"] and order["plan"][k] is not None}
+        if p:
+            core["plan"] = p
     blob = json.dumps(core, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def _norm_cfg_snapshot(cfg):
+    c = dict(DEFAULTS)
+    c.update(cfg or {})
+    out = {}
+    for k in sorted(DEFAULTS):
+        v = c.get(k)
+        if k == "blocked":
+            out[k] = sorted({normalize_symbol(str(x)) for x in (v or []) if normalize_symbol(str(x))})
+        elif k in ("paper", "require_stop", "fractional", "allow_options", "allow_margin", "allow_short"):
+            out[k] = bool(v)
+        elif k in ("exchange", "product"):
+            out[k] = str(v or "").strip().upper()
+        elif k == "broker":
+            out[k] = str(v or "").strip().lower()
+        elif k in ("no_entries_before", "no_entries_after", "flat_by"):
+            out[k] = str(v).strip() if v not in (None, "", False) else None
+        elif v is not None:
+            f = _f(v)
+            out[k] = round(f, 4) if f is not None else v
+        else:
+            out[k] = None
+    return out
+
+
+def config_fingerprint(cfg):
+    blob = json.dumps(_norm_cfg_snapshot(cfg), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def portfolio_fingerprint(portfolio, default_exch="NSE"):
+    if portfolio is None:
+        return "none"
+    cash = round(_f(portfolio.get("cash")) or 0.0, 2)
+    rows = []
+    for p in portfolio.get("positions", []) or []:
+        t = normalize_symbol(str(p.get("tradingsymbol") or p.get("ticker") or p.get("symbol") or ""))
+        if not t:
+            continue
+        ex = str(p.get("exchange") or default_exch or "NSE").strip().upper()
+        lots = p.get("lots") or []
+        if lots:
+            for l in lots:
+                pr = str(l.get("product") or p.get("product") or "").strip().upper() or None
+                rows.append((ex, t, pr, round(_f(l.get("shares")) or 0.0, 6), round(_f(l.get("cost")) or 0.0, 2)))
+        else:
+            pr = str(p.get("product") or "").strip().upper() or None
+            sh = _f(p.get("shares", p.get("qty", p.get("quantity")))) or 0.0
+            rows.append((ex, t, pr, round(sh, 6), 0.0))
+    rows.sort(key=lambda r: (r[0], r[1], r[2] or "", r[3], r[4]))
+    blob = json.dumps({"cash": cash, "rows": rows}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+
+
+def executions_fingerprint(state, today):
+    rows = []
+    for rec in (state or {}).get("orders", []) or []:
+        if rec.get("status") in ("placed", "filled") and rec_day(rec) == today:
+            rows.append((
+                str(rec.get("status") or ""),
+                normalize_symbol(str(rec.get("symbol") or rec.get("tradingsymbol") or "")),
+                str(rec.get("side") or rec.get("transaction_type") or "").strip().upper(),
+                round(_f(rec.get("qty") if rec.get("qty") is not None else rec.get("quantity")) or 0.0, 6),
+                round(_f(rec.get("price")) or 0.0, 4),
+                str(rec.get("fingerprint") or ""),
+                str(rec.get("at") or ""),
+            ))
+    blob = json.dumps(rows, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
 
@@ -337,30 +434,98 @@ def indian_charges(buy_price, sell_price, qty, product="MIS", exchange="NSE"):
 
 def account(cfg, portfolio, prices):
     warnings = []
+    default_exch = str(cfg.get("exchange") or "NSE").strip().upper()
     if portfolio is None:
         budget = _f(cfg.get("budget"))
         if not budget:
             raise RiskError("no trader/portfolio.json and no budget in config: nothing to check against")
-        return {"cash": budget, "shares": {}, "values": {}}, warnings
+        return {"cash": budget, "shares": {}, "holdings": {}, "values": {}}, warnings
     cash = _f(portfolio.get("cash"))
     if cash is None:
         raise RiskError('portfolio.json needs a "cash" number')
-    shares, values = {}, {}
+    shares, holdings, values = {}, {}, {}
     for p in portfolio.get("positions", []):
         t = normalize_symbol(str(p.get("tradingsymbol") or p.get("ticker") or p.get("symbol") or ""))
         if not t:
             continue
+        ex = str(p.get("exchange") or default_exch).strip().upper()
+        pos_prod = str(p["product"]).strip().upper() if p.get("product") else None
+        buckets = holdings.setdefault((ex, t), {})
+        lots = p.get("lots") or []
+        lot_sum = 0.0
+        for l in lots:
+            ls = _f(l.get("shares")) or 0.0
+            lp = str(l["product"]).strip().upper() if l.get("product") else pos_prod
+            buckets[lp] = buckets.get(lp, 0.0) + ls
+            lot_sum += ls
         n = _f(p.get("shares", p.get("qty", p.get("quantity"))))
         if n is None:
-            n = sum(_f(l.get("shares")) or 0 for l in p.get("lots", []))
-        shares[t] = shares.get(t, 0) + n
+            n = lot_sum
+        elif not lots or abs(n - lot_sum) > 1e-9:
+            rem = n - lot_sum
+            buckets[pos_prod] = buckets.get(pos_prod, 0.0) + rem
+        shares[t] = shares.get(t, 0.0) + n
         if prices.get(t):
             values[t] = shares[t] * prices[t]
         else:
-            basis = sum(_f(l.get("cost")) or 0 for l in p.get("lots", []))
-            values[t] = basis
+            basis = sum(_f(l.get("cost")) or 0 for l in lots)
+            values[t] = values.get(t, 0.0) + basis
             warnings.append("no price for %s: valued at cost basis %s" % (t, money(basis)))
-    return {"cash": cash, "shares": shares, "values": values}, warnings
+    return {"cash": cash, "shares": shares, "holdings": holdings, "values": values}, warnings
+
+
+def _avail_long(holdings, exch, sym, prod):
+    b = holdings.get((exch, sym), {})
+    return max(b.get(prod, 0.0), 0.0) + max(b.get(None, 0.0), 0.0)
+
+
+def _avail_short(holdings, exch, sym, prod):
+    b = holdings.get((exch, sym), {})
+    return max(-b.get(prod, 0.0), 0.0) + max(-b.get(None, 0.0), 0.0)
+
+
+def _other_holdings_note(holdings, exch, sym, prod):
+    parts = []
+    for (e, s), b in sorted(holdings.items()):
+        if s != sym:
+            continue
+        for pr, sh in sorted(b.items(), key=lambda kv: kv[0] or ""):
+            if sh <= 1e-9:
+                continue
+            if e == exch and (pr == prod or pr is None):
+                continue
+            parts.append("%s %s:%s" % (_num(sh), e, pr or "untagged"))
+    return (", ".join(parts)) if parts else ""
+
+
+def _apply_batch_shares(holdings, shares_tot, exch, sym, prod, side, q):
+    b = holdings.setdefault((exch, sym), {})
+    if side == "BUY":
+        rem = q
+        if b.get(prod, 0.0) < -1e-9:
+            cover = min(rem, -b[prod])
+            b[prod] += cover
+            rem -= cover
+        if rem > 1e-9 and b.get(None, 0.0) < -1e-9:
+            cover_u = min(rem, -b[None])
+            b[None] += cover_u
+            rem -= cover_u
+        if rem > 1e-9:
+            b[prod] = b.get(prod, 0.0) + rem
+        shares_tot[sym] = shares_tot.get(sym, 0.0) + q
+    elif side == "SELL":
+        rem = q
+        if b.get(prod, 0.0) > 1e-9:
+            take = min(rem, b[prod])
+            b[prod] -= take
+            rem -= take
+        if rem > 1e-9 and b.get(None, 0.0) > 1e-9:
+            take_u = min(rem, b[None])
+            b[None] -= take_u
+            rem -= take_u
+        if rem > 1e-9:
+            b[prod] = b.get(prod, 0.0) - rem
+        shares_tot[sym] = shares_tot.get(sym, 0.0) - q
 
 
 def rec_day(rec):
@@ -478,8 +643,22 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         elif sym and not NSE_SYMBOL_RE.match(sym):
             reasons.append("asset: %s does not look like an NSE equity symbol" % sym)
 
-        # reference price
-        plan_entry = _f(plan.get("entry"))
+        # entry vs exit (matched by exchange, symbol, and product)
+        held_long = _avail_long(acct["holdings"], exch, sym, prod)
+        held_short = _avail_short(acct["holdings"], exch, sym, prod)
+        held_value = acct["values"].get(sym, 0.0)
+        exiting = False
+        if side == "SELL" and held_long > 1e-9 and q is not None:
+            exiting = q <= held_long + 1e-9
+        elif side == "BUY" and held_short > 1e-9 and q is not None:
+            exiting = q <= held_short + 1e-9
+        kind = "exit" if exiting else "entry"
+
+        # reference price (never use a stale quote or prior-day plan to approve a new MARKET entry)
+        plan_entry_raw = _f(plan.get("entry"))
+        plan_date = str(plan.get("date")).strip() if plan.get("date") else None
+        plan_stale = bool(plan_date and plan_date != today)
+        plan_entry = None if (plan_stale and kind == "entry") else plan_entry_raw
         live = fresh(sym)
         ref, ref_from = None, None
         if otype in ("LIMIT", "SL"):
@@ -494,7 +673,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                 if live and ref_from == "price" and plan_entry and live > plan_entry + PAISA_EPS:
                     info.append("%s last %s is above plan entry %s: risk measured from %s"
                                 % (sym, money(ref), money(plan_entry), money(ref)))
-            elif sym in prices:
+            elif kind == "exit" and sym in prices:
                 ref, ref_from = prices[sym], "stale price"
         if plan_entry and live is None and sym in prices and price_times is not None and otype == "MARKET":
             warns.append("the %s price in trader/prices.json is older than %d minutes: not used"
@@ -502,18 +681,17 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         if q and ref:
             value = round(q * ref, 2)
 
-        # entry vs exit
-        held = acct["shares"].get(sym, 0.0)
-        held_value = acct["values"].get(sym, 0.0)
-        exiting = False
-        if side == "SELL" and held > 1e-9 and q is not None:
-            exiting = q <= held + 1e-9
-        elif side == "BUY" and held < -1e-9 and q is not None:
-            exiting = q <= -held + 1e-9
-        kind = "exit" if exiting else "entry"
         if kind == "entry" and value is None and q:
-            later.append("price: no price for %s to size %s shares; run trader-alerts: alerts.py quote %s --write"
-                         % (sym, _num(q), sym))
+            if sym in prices and live is None:
+                later.append("price: %s quote in trader/prices.json is stale (>%d min old or undated); "
+                             "refresh quotes (alerts.py quote %s --write) or use a LIMIT order"
+                             % (sym, FRESH_MINUTES, sym))
+            elif plan_stale:
+                later.append("price: plan entry for %s is dated %s, not %s; refresh the plan or quotes"
+                             % (sym, plan_date, today))
+            else:
+                later.append("price: no price for %s to size %s shares; run trader-alerts: alerts.py quote %s --write"
+                             % (sym, _num(q), sym))
 
         # blocked & size
         if sym in blocked:
@@ -543,22 +721,35 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                              % (sym, money(pos_after), 100.0 * pos_after / total, money(total),
                                 _pct(c["max_position_pct"])))
         if side == "SELL" and sym and kind == "entry":
-            over = (q > held + 1e-9) if q is not None else (held <= 0)
+            over = (q > held_long + 1e-9) if q is not None else (held_long <= 0)
+            other_note = _other_holdings_note(acct["holdings"], exch, sym, prod)
+            other_s = (" (%s held in another product/exchange)" % other_note) if other_note else ""
             if over and prod == "CNC":
-                reasons.append("short: selling more %s than held (%s shares) as CNC; Indian delivery (CNC) "
+                reasons.append("short: selling more %s:%s (CNC) than held (%s shares%s); Indian delivery (CNC) "
                                "shorts are not allowed and go to NSE auction with a penalty. Only intraday "
-                               "(MIS) shorts are possible" % (sym, _num(held)))
+                               "(MIS) shorts are possible" % (exch, sym, _num(held_long), other_s))
             elif over and not c.get("allow_short"):
-                reasons.append("short: selling more %s than held (%s shares); short selling is off. "
-                               "If you bought it, record the fill first (ticket.py fill)" % (sym, _num(held)))
+                reasons.append("short: selling more %s:%s (%s) than held (%s %s shares%s); short selling is off. "
+                               "If you bought it, record the fill first (ticket.py fill)"
+                               % (exch, sym, prod, _num(held_long), prod, other_s))
 
-        # day-trade checks: stop, loss, R:R, charges impact, daily loss, trades, window
-        max_loss = net_max_loss = risk_ps = rr = net_rr = stop = target = None
+        # day-trade checks: stop (worst SL-limit fill), loss, R:R, charges impact, daily loss, trades, window
+        max_loss = net_max_loss = risk_ps = worst_risk_ps = rr = net_rr = stop = worst_stop = target = None
         if kind == "entry" and side in ("BUY", "SELL"):
             long = side == "BUY"
             leg_stop = _f(sl_leg.get("trigger_price"))
             plan_stop = _f(plan.get("stop"))
             stop = leg_stop if leg_stop else plan_stop
+            worst_stop = stop
+            sl_otype = str(sl_leg.get("order_type") or "SL").strip().upper()
+            sl_lim = _f(sl_leg.get("price")) if leg_stop and sl_otype == "SL" else _f(plan.get("stop_limit"))
+            if stop and sl_lim and (leg_stop or not sl_leg):
+                if long and sl_lim > stop + PAISA_EPS:
+                    later.append("stop: SELL SL limit %s cannot be above trigger %s" % (money(sl_lim), money(stop)))
+                elif not long and sl_lim < stop - PAISA_EPS:
+                    later.append("stop: BUY SL limit %s cannot be below trigger %s" % (money(sl_lim), money(stop)))
+                else:
+                    worst_stop = sl_lim
             target = _f(tp_leg.get("price")) or _f(plan.get("target"))
             if leg_stop and plan_stop and abs(leg_stop - plan_stop) > PAISA_EPS:
                 warns.append("SL leg trigger %s differs from plan stop %s: SL leg is what protects the trade"
@@ -581,19 +772,23 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                                  % (money(stop), "below" if long else "above", money(ref), side))
                 else:
                     risk_p = int(round(abs(ref - stop) * 100))
+                    worst_risk_p = int(round(abs(ref - worst_stop) * 100))
                     risk_ps = risk_p / 100.0
+                    worst_risk_ps = worst_risk_p / 100.0
                     shares = q if q is not None else 0
-                    max_loss = round(shares * risk_ps, 2)
-                    buy_s, sell_s = (ref, stop) if long else (stop, ref)
+                    max_loss = round(shares * worst_risk_ps, 2)
+                    buy_s, sell_s = (ref, worst_stop) if long else (worst_stop, ref)
                     ch_stop = indian_charges(buy_s, sell_s, shares, prod, exch) if shares > 0 else {"total": 0.0}
                     net_max_loss = round(max_loss + ch_stop["total"], 2)
                     cap = _f(c.get("max_loss_per_trade_inr"))
+                    stop_desc = ("SL limit %s (trigger %s)" % (money(worst_stop), money(stop))
+                                 if abs(worst_stop - stop) > PAISA_EPS else "stop %s" % money(stop))
                     if cap and max_loss > cap + PAISA_EPS:
-                        later.append("loss: %s shares x %s risk/share = %s at stop, over your %s max loss per trade"
-                                     % (_num(shares), money(risk_ps), money(max_loss), money(cap)))
+                        later.append("loss: %s shares x %s risk/share = %s at %s, over your %s max loss per trade"
+                                     % (_num(shares), money(worst_risk_ps), money(max_loss), stop_desc, money(cap)))
                     elif cap and net_max_loss > cap + PAISA_EPS:
-                        warns.append("net max loss incl. Indian %s charges (%s) is %s, slightly above your %s cap"
-                                     % (prod, money(ch_stop["total"]), money(net_max_loss), money(cap)))
+                        warns.append("net max loss incl. Indian %s charges (%s) is %s at %s, slightly above your %s cap"
+                                     % (prod, money(ch_stop["total"]), money(net_max_loss), stop_desc, money(cap)))
                     min_rr = _f(c.get("min_reward_risk"))
                     if target:
                         if (long and target <= ref + PAISA_EPS) or (not long and target >= ref - PAISA_EPS):
@@ -626,10 +821,14 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                              % (len(entries_today), batch_entries, cap_t))
             later.extend(win_reasons)
             if stop and ref and risk_ps:
-                info.append("entry %s (%s), stop %s, target %s: risk %s/share"
-                            % (money(ref), REF_WORDS.get(ref_from, ref_from), money(stop),
+                lim_note = (" (SL limit %s, %s/share; non-fill possible on gap/circuit lock)"
+                            % (money(worst_stop), money(worst_risk_ps))
+                            if worst_stop and abs(worst_stop - stop) > PAISA_EPS
+                            else " (conditional on stop fill; gap/circuit lock can exceed)")
+                info.append("entry %s (%s), stop %s%s, target %s: trigger risk %s/share"
+                            % (money(ref), REF_WORDS.get(ref_from, ref_from), money(stop), lim_note,
                                money(target) if target else "none", money(risk_ps)))
-                info.append("max loss %s gross / %s net%s, R:R %s gross / %s net%s"
+                info.append("conditional max loss %s gross / %s net%s, R:R %s gross / %s net%s"
                             % (money(max_loss), money(net_max_loss),
                                (" (limit %s)" % money(c["max_loss_per_trade_inr"]))
                                if _f(c.get("max_loss_per_trade_inr")) else "",
@@ -669,13 +868,13 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     acct["cash"] -= value
                     acct["values"][sym] = acct["values"].get(sym, 0.0) + value
                 if q is not None:
-                    acct["shares"][sym] = held + q
+                    _apply_batch_shares(acct["holdings"], acct["shares"], exch, sym, prod, "BUY", q)
             elif side == "SELL":
                 if value is not None:
                     acct["cash"] += value
                     acct["values"][sym] = max(acct["values"].get(sym, 0.0) - value, 0.0)
                 if q is not None:
-                    acct["shares"][sym] = held - q
+                    _apply_batch_shares(acct["holdings"], acct["shares"], exch, sym, prod, "SELL", q)
 
         results.append({
             "index": i, "exchange": exch, "symbol": sym, "side": side, "product": prod, "kind": kind,
@@ -683,7 +882,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             "amount": "%s shares" % (_num(q) if q is not None else "?"),
             "value_inr": round(value, 2) if value is not None else None,
             "entry_ref": round(ref, 2) if ref else None, "entry_ref_from": ref_from,
-            "stop": stop, "target": target, "risk_per_share": risk_ps,
+            "stop": stop, "stop_limit": worst_stop if worst_stop != stop else None,
+            "target": target, "risk_per_share": risk_ps, "worst_risk_per_share": worst_risk_ps,
             "max_loss": max_loss, "net_max_loss": net_max_loss,
             "reward_risk": rr, "net_reward_risk": net_rr,
             "fingerprint": fingerprint(o), "verdict": verdict,
@@ -695,7 +895,12 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         "currency": "INR",
         "date": today,
         "now_ist": now_ist.strftime("%Y-%m-%d %H:%M"),
+        "checked_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "paper": bool(c.get("paper", True)),
+        "config": _norm_cfg_snapshot(c),
+        "config_fingerprint": config_fingerprint(c),
+        "portfolio_fingerprint": portfolio_fingerprint(portfolio, str(c.get("exchange") or "NSE")),
+        "executions_fingerprint": executions_fingerprint(state, today),
         "results": results,
         "pass": sum(1 for r in results if r["verdict"] == "PASS"),
         "block": sum(1 for r in results if r["verdict"] == "BLOCK"),
@@ -796,9 +1001,9 @@ def main(argv=None):
             if d:
                 os.makedirs(d, exist_ok=True)
             rec = dict(res)
-            rec["checked_at"] = datetime.datetime.now(datetime.timezone.utc).replace(
-                microsecond=0, tzinfo=None).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rec["checked_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
             rec["orders_file"] = a.orders
+            rec["portfolio_path"] = a.portfolio
             tmp = a.out + ".tmp"
             with open(tmp, "w", encoding="utf-8") as fh:
                 json.dump(rec, fh, indent=2)

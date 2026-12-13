@@ -59,7 +59,12 @@ UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0-nse; +https://github.com/rkc
 BACKOFF = 5.0
 HOSTS = ("query2", "query1")
 INTERVALS = {"1m": 60, "5m": 300}
-DEFAULTS = {"flat_by": "15:15", "min_reward_risk": 1.0}
+DEFAULTS = {
+    "flat_by": "15:15",
+    "min_reward_risk": 1.0,
+    "no_entries_before": "09:30",
+    "no_entries_after": "15:00",
+}
 ATR_BARS = 14
 MIN_RISK_PCT = Decimal("0.05")
 PAISA = Decimal("0.01")
@@ -573,7 +578,9 @@ def gather(a):
         info = {"symbol": normalize_symbol(a.symbol), "entry": a.entry,
                 "setup": a.setup or ("orb" if a.or_high is not None else "level"),
                 "date": a.date, "entry_time": a.time, "entry_bar": a.entry_bar, "interval": a.interval or "5m",
-                "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes, "source": "flags"}
+                "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes,
+                "no_entries_before": None, "no_entries_after": None,
+                "min_volume_x": getattr(a, "min_volume_x", None), "source": "flags"}
     else:
         path = a.from_path or "trader/entry.json"
         doc = read_json(path, "entry (run /trader-entry first, or give --symbol and --entry)")
@@ -583,6 +590,9 @@ def gather(a):
             raise PlanError("%s says %s is %s, not triggered: plan once it triggers, or give --entry PRICE to plan ahead"
                             % (path, doc.get("symbol"), doc.get("status") or "unknown"))
         orr = doc.get("opening_range") or {}
+        mvx = getattr(a, "min_volume_x", None)
+        if mvx is None:
+            mvx = doc.get("min_volume_x")
         info = {"symbol": normalize_symbol(str(doc.get("symbol") or "")),
                 "entry": a.entry if a.entry is not None else doc.get("price"),
                 "setup": a.setup or doc.get("setup") or "orb", "date": a.date or doc.get("date"),
@@ -591,7 +601,10 @@ def gather(a):
                 "interval": a.interval or doc.get("interval") or "5m",
                 "or_high": a.or_high if a.or_high is not None else orr.get("high"),
                 "or_low": a.or_low if a.or_low is not None else orr.get("low"),
-                "or_minutes": orr.get("minutes") or a.or_minutes, "source": path}
+                "or_minutes": orr.get("minutes") or a.or_minutes,
+                "no_entries_before": doc.get("no_entries_before"),
+                "no_entries_after": doc.get("no_entries_after"),
+                "min_volume_x": mvx, "source": path}
         if not info["symbol"] or info["entry"] is None:
             raise PlanError("%s has no symbol or price" % path)
     if info["interval"] not in INTERVALS:
@@ -634,16 +647,26 @@ def build_plan(a, now_utc):
         orr = {"high": float(paise(info["or_high"])), "low": float(paise(info["or_low"])),
                "minutes": int(info["or_minutes"] or 15)}
     est_stat_per_share = paise(c["entry"] * MIS_STATUTORY_PCT / 100)
+    no_before = hm(parse_hhmm(info.get("no_entries_before") or cfg.get("no_entries_before") or "09:30",
+                              "no_entries_before"))
+    no_after = hm(parse_hhmm(info.get("no_entries_after") or cfg.get("no_entries_after") or "15:00",
+                             "no_entries_after"))
     plan = {"created_by": "trader-exit", "exchange": "NSE", "symbol": info["symbol"], "side": "buy",
             "product": "MIS", "date": day.isoformat(), "setup": info["setup"],
             "entry": float(c["entry"]), "entry_time": ampm(entry_time) if entry_time else None,
             "entry_bar": info["entry_bar"], "interval": info["interval"], "opening_range": orr,
+            "no_entries_before": no_before, "no_entries_after": no_after,
             "stop": float(c["stop"]), "stop_rule": stop_rule, "stop_label": c["stop_label"],
             "target": float(c["target"]), "target_r": float(c["target_r"]), "target_label": c["target_label"],
             "risk_per_share": float(c["risk"]), "reward_risk": float(c["reward_risk"]),
             "tick_size": float(c["tick_size"]), "est_statutory_per_share": float(est_stat_per_share),
             "flat_by": flat_by, "stop_detail": c["stop_detail"],
             "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), "note": NOTE}
+    if info.get("min_volume_x") is not None:
+        mv = float(info["min_volume_x"])
+        if mv <= 0:
+            raise PlanError("--min-volume-x must be above 0")
+        plan["min_volume_x"] = mv
     if atr is not None:
         plan["atr"] = round(atr, 4)
         plan["atr_bars"] = atr_n
@@ -752,6 +775,7 @@ def main(argv=None):
     p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="buy only")
     p.add_argument("--stop", help="or-mid (orb default), or-low, price:X, pct:X, atr:K")
     p.add_argument("--target", help="2R (default), 1R, 1.5R, price:X")
+    p.add_argument("--min-volume-x", type=float, help="carry trigger volume threshold into plan.json")
     p.add_argument("--flat-by", help="HH:MM IST (default: config flat_by, 15:15)")
     p.add_argument("--config", default="trader/config.json")
     p.add_argument("--offline", metavar="PATH", help="saved Yahoo .NS chart JSON for an atr stop")

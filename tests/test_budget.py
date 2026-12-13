@@ -72,32 +72,37 @@ class NseSizingAndCharges(unittest.TestCase):
                                                                    "dp")), 2))
 
     def test_reliance_sizes_in_inr_with_net_rr_and_kite_legs(self):
-        # ₹1,00,000 budget, ₹1,000 max loss -> risk ₹7.50/sh -> max loss allows 133 shares,
-        # position cap 75% (₹75,000) / ₹1,285.50 = 58 shares (binds!)
+        # ₹1,00,000 budget, ₹1,000 max loss -> SL limit 1276.70 gives ₹8.80/sh worst SL-limit risk
+        # (max loss allows 113 shares), position cap 75% (₹75,000) / ₹1,285.50 = 58 shares (binds!)
         s = size.size_trade(plan(), cfg(), today=TODAY)
         self.assertEqual(s["qty"], 58)
         self.assertEqual(s["bound_by"], "position cap")
-        self.assertEqual(s["max_loss"], 435.0)
+        self.assertEqual(s["stop_limit"], 1276.7)
+        self.assertEqual(s["trigger_max_loss"], 435.0)
+        self.assertEqual(s["max_loss"], 510.4)
         self.assertGreater(s["net_max_loss"], s["max_loss"])
         self.assertLess(s["net_reward_risk"], s["reward_risk"])
 
-        # Smaller max loss (₹300) binds at floor(300 / 7.50) = 40 shares
+        # Smaller max loss (₹300) binds on worst SL-limit risk: floor(300 / 8.80) = 34 shares (₹299.20 <= ₹300)
         s2 = size.size_trade(plan(), cfg(max_loss_per_trade_inr=300), today=TODAY)
-        self.assertEqual((s2["qty"], s2["bound_by"], s2["max_loss"]), (40, "max loss", 300.0))
+        self.assertEqual((s2["qty"], s2["bound_by"], s2["max_loss"]), (34, "max loss", 299.2))
 
         order = size.kite_order(s2)
         self.assertEqual(order["exchange"], "NSE")
         self.assertEqual(order["tradingsymbol"], "RELIANCE")
         self.assertEqual(order["transaction_type"], "BUY")
-        self.assertEqual(order["quantity"], 40)
+        self.assertEqual(order["quantity"], 34)
         self.assertEqual(order["product"], "MIS")
         self.assertEqual(order["order_type"], "MARKET")
         self.assertEqual(order["stop_loss"]["order_type"], "SL")
         self.assertEqual(order["stop_loss"]["trigger_price"], 1278.0)
-        self.assertLess(order["stop_loss"]["price"], 1278.0)
+        self.assertEqual(order["stop_loss"]["price"], 1276.7)
         self.assertEqual(order["take_profit"]["order_type"], "LIMIT")
         self.assertEqual(order["take_profit"]["price"], 1293.0)
         self.assertIn("charges", order)
+        rep = size.plan_report(s2, order)
+        self.assertIn("Conditional max loss if SL fills at limit", rep)
+        self.assertIn("does not fill", rep)
 
     def test_refusals_zero_shares_and_stale_day(self):
         s = size.size_trade(plan(stop=100.0), cfg(max_loss_per_trade_inr=500), today=TODAY)
@@ -138,9 +143,9 @@ class NseSizingAndCharges(unittest.TestCase):
             self.assertTrue(all(isinstance(o["quantity"], int) and o["quantity"] > 0 for o in j["orders"]))
 
     def test_all_four_limits_can_bind_plus_limit_order_and_fresh_price(self):
-        # 1. max loss binds
+        # 1. max loss binds on worst SL-limit risk (1285.50 - 1276.70 = 8.80 -> 34 shares)
         s_loss = size.size_trade(plan(), cfg(max_loss_per_trade_inr=300), today=TODAY)
-        self.assertEqual((s_loss["bound_by"], s_loss["qty"]), ("max loss", 40))
+        self.assertEqual((s_loss["bound_by"], s_loss["qty"]), ("max loss", 34))
         # 2. position cap binds
         s_pos = size.size_trade(plan(), cfg(max_position_pct=20, max_order_inr=75000), today=TODAY)
         self.assertEqual(s_pos["bound_by"], "position cap")
@@ -164,10 +169,11 @@ class NseSizingAndCharges(unittest.TestCase):
         self.assertAlmostEqual(round(sl_price * 10) / 10.0, sl_price, places=6)
         self.assertLess(sl_price, o_lim["stop_loss"]["trigger_price"])
 
-        # Higher fresh price widens risk/share and shrinks size
+        # Higher fresh price widens risk/share (trigger 10.0, SL-limit 11.3) and shrinks size to 26 shares
         s_hi = size.size_trade(plan(), cfg(max_loss_per_trade_inr=300), price=1288.0, today=TODAY)
         self.assertEqual(s_hi["risk_per_share"], 10.0)
-        self.assertEqual(s_hi["qty"], 30)
+        self.assertEqual(s_hi["worst_risk_per_share"], 11.3)
+        self.assertEqual(s_hi["qty"], 26)
 
         # Min order INR & min_reward_risk refusals
         s_min = size.size_trade(plan(), cfg(min_order_inr=50000, max_order_inr=10000), today=TODAY)

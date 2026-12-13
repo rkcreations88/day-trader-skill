@@ -66,12 +66,19 @@ class NseRiskChecks(unittest.TestCase):
         r = res["results"][0]
         self.assertEqual(r["verdict"], "PASS", r["reasons"])
         self.assertEqual((r["exchange"], r["symbol"], r["side"], r["product"]), ("NSE", "RELIANCE", "BUY", "MIS"))
-        self.assertEqual(r["max_loss"], 300.0)
-        self.assertGreater(r["net_max_loss"], 300.0)
+        self.assertEqual(r["max_loss"], 352.0)  # 40 shares x (1285.50 - 1276.70 SL limit)
+        self.assertEqual(r["max_loss"], ticket.max_loss(o)[0])
+        self.assertGreater(r["net_max_loss"], 352.0)
         self.assertIn("NOT OCO", warnings(res))
         self.assertEqual(check.fingerprint(o), ticket.fingerprint(o))
         self.assertEqual(check.KITE_FIELDS, ticket.KITE_FIELDS)
+        self.assertEqual(check.PLAN_RISK_FIELDS, ticket.PLAN_RISK_FIELDS)
         self.assertNotEqual(check.fingerprint(dict(o, quantity=41)), check.fingerprint(o))
+        # Changing any risk-relevant plan field invalidates the shared fingerprint
+        for field, val in (("entry", 1290.0), ("stop", 1200.0), ("target", 1310.0)):
+            changed = dict(o, plan=dict(o["plan"], **{field: val}))
+            self.assertNotEqual(check.fingerprint(changed), check.fingerprint(o), field)
+            self.assertEqual(check.fingerprint(changed), ticket.fingerprint(changed), field)
 
     def test_loss_limit_and_charges_net_rr_warning(self):
         o = reliance_order(quantity=140)
@@ -199,9 +206,9 @@ class NseRiskChecks(unittest.TestCase):
         self.assertEqual(verdicts(res_sh), ["BLOCK"])
         self.assertIn("short selling is off", reasons(res_sh))
 
-        # Stale price (>15m old) ignored with warning instead of inflating risk
+        # Stale price (>15m old) ignored with warning when today's plan entry is present
         stale_t = datetime.datetime(2026, 12, 11, 3, 50, 0)  # 09:20 IST (40m before 10:00)
-        res_st = check.check([reliance_order()], cfg(max_loss_per_trade_inr=300),
+        res_st = check.check([reliance_order()], cfg(max_loss_per_trade_inr=360),
                              prices={"RELIANCE": 1350.0}, now=at(NOW), price_times={"RELIANCE": stale_t})
         self.assertEqual(verdicts(res_st), ["PASS"])
         self.assertIn("older than 15 minutes", warnings(res_st))
@@ -210,7 +217,7 @@ class NseRiskChecks(unittest.TestCase):
         res_live = check.check([reliance_order()], cfg(paper=False), now=at(NOW))
         self.assertTrue(any("LIVE account" in w for w in res_live["warnings"]))
 
-        # Short entry (allow_short: true) passes (stop, ref) to indian_charges so STT hits sell leg (ref)
+        # Short entry (allow_short: true) uses BUY SL limit (1294.0) for worst loss and STT on sell leg (ref)
         short_ord = {
             "variety": "regular", "exchange": "NSE", "tradingsymbol": "RELIANCE",
             "transaction_type": "SELL", "quantity": 40, "product": "MIS",
@@ -221,13 +228,111 @@ class NseRiskChecks(unittest.TestCase):
         }
         res_short = check.check([short_ord], cfg(allow_short=True), now=at(NOW))
         self.assertEqual(verdicts(res_short), ["PASS"], res_short["results"][0]["reasons"])
-        expected_ch = check.indian_charges(1293.0, 1285.5, 40, "MIS")["total"]
-        self.assertEqual(res_short["results"][0]["net_max_loss"], round(300.0 + expected_ch, 2))
+        expected_ch = check.indian_charges(1294.0, 1285.5, 40, "MIS")["total"]
+        self.assertEqual(res_short["results"][0]["max_loss"], 340.0)
+        self.assertEqual(res_short["results"][0]["net_max_loss"], round(340.0 + expected_ch, 2))
 
         # A CNC (delivery) short is blocked even with allow_short: only MIS can short in India
         res_cnc = check.check([dict(short_ord, product="CNC")], cfg(allow_short=True), now=at(NOW))
         self.assertEqual(verdicts(res_cnc), ["BLOCK"])
         self.assertIn("CNC", reasons(res_cnc))
+
+    def test_sl_limit_gates_trade_and_daily_loss(self):
+        # Entry ₹1,000 x 50 shares with SL trigger ₹990 (₹500 at trigger) and SL limit ₹970 (₹1,500 worst fill)
+        o = {
+            "variety": "regular", "exchange": "NSE", "tradingsymbol": "RELIANCE",
+            "transaction_type": "BUY", "quantity": 50, "product": "MIS",
+            "order_type": "LIMIT", "validity": "DAY", "price": 1000.0,
+            "stop_loss": {"order_type": "SL", "trigger_price": 990.0, "price": 970.0},
+            "take_profit": {"order_type": "LIMIT", "price": 1020.0},
+            "plan": {"entry": 1000.0, "stop": 990.0, "target": 1020.0},
+        }
+        res = check.check([o], cfg(max_loss_per_trade_inr=1000), now=at(NOW))
+        self.assertEqual(verdicts(res), ["BLOCK"])
+        self.assertEqual(res["results"][0]["max_loss"], 1500.0)
+        self.assertEqual(res["results"][0]["max_loss"], ticket.max_loss(o)[0])
+        self.assertIn("SL limit ₹970", reasons(res))
+
+        # Two orders whose triggers fit ₹2,000 daily loss (₹500 + ₹500) but SL limits total ₹3,000 > ₹2,500
+        o2 = dict(o, tradingsymbol="TCS")
+        res_daily = check.check([o, o2], cfg(budget=200000, max_order_inr=100000, max_position_pct=100,
+                                             max_loss_per_trade_inr=1600, max_daily_loss_inr=2500), now=at(NOW))
+        self.assertEqual(verdicts(res_daily), ["PASS", "BLOCK"])
+        self.assertIn("daily loss:", reasons(res_daily, 1))
+
+        # SELL SL limit above trigger is rejected
+        bad_sl = dict(o, stop_loss={"order_type": "SL", "trigger_price": 990.0, "price": 995.0})
+        res_bad = check.check([bad_sl], cfg(max_loss_per_trade_inr=2000), now=at(NOW))
+        self.assertEqual(verdicts(res_bad), ["BLOCK"])
+        self.assertIn("cannot be above trigger", reasons(res_bad))
+
+    def test_holdings_matched_by_exchange_and_product_for_exits(self):
+        # Holding 50 CNC shares does NOT make an MIS sell an exit (would open an intraday short on Kite)
+        pf_cnc = {"cash": 100000.0, "positions": [
+            {"tradingsymbol": "RELIANCE", "exchange": "NSE", "shares": 50,
+             "lots": [{"shares": 50, "product": "CNC", "cost": 50000.0}]}
+        ]}
+        sell_mis = {"variety": "regular", "exchange": "NSE", "tradingsymbol": "RELIANCE",
+                    "transaction_type": "SELL", "quantity": 50, "product": "MIS",
+                    "order_type": "MARKET", "validity": "DAY"}
+        res_mis = check.check([sell_mis], cfg(), portfolio=pf_cnc, prices={"RELIANCE": 1000.0}, now=at(NOW))
+        self.assertEqual(verdicts(res_mis), ["BLOCK"])
+        self.assertEqual(res_mis["results"][0]["kind"], "entry")
+        self.assertIn("short", reasons(res_mis))
+        self.assertIn("CNC", reasons(res_mis))
+
+        # Matching CNC sell on NSE IS an exit and passes even past entry window
+        sell_cnc = dict(sell_mis, product="CNC")
+        res_cnc = check.check([sell_cnc], cfg(), portfolio=pf_cnc, prices={"RELIANCE": 1000.0},
+                              now=at("2026-12-11 15:15"))
+        self.assertEqual(verdicts(res_cnc), ["PASS"])
+        self.assertEqual(res_cnc["results"][0]["kind"], "exit")
+
+        # Selling on BSE when held on NSE is not treated as closing the NSE position
+        sell_bse = dict(sell_cnc, exchange="BSE")
+        res_bse = check.check([sell_bse], cfg(), portfolio=pf_cnc, prices={"RELIANCE": 1000.0}, now=at(NOW))
+        self.assertEqual(verdicts(res_bse), ["BLOCK"])
+        self.assertEqual(res_bse["results"][0]["kind"], "entry")
+
+        # Earlier BUY CNC in the same batch does not grant exit exemption to a later SELL MIS
+        buy_cnc = {"variety": "regular", "exchange": "NSE", "tradingsymbol": "TCS",
+                   "transaction_type": "BUY", "quantity": 10, "product": "CNC",
+                   "order_type": "LIMIT", "validity": "DAY", "price": 4000.0,
+                   "stop_loss": {"order_type": "SL", "trigger_price": 3960.0, "price": 3955.0},
+                   "take_profit": {"order_type": "LIMIT", "price": 4060.0}}
+        sell_tcs_mis = {"variety": "regular", "exchange": "NSE", "tradingsymbol": "TCS",
+                        "transaction_type": "SELL", "quantity": 10, "product": "MIS",
+                        "order_type": "MARKET", "validity": "DAY"}
+        res_batch = check.check([buy_cnc, sell_tcs_mis], cfg(budget=200000), prices={"TCS": 4000.0}, now=at(NOW))
+        self.assertEqual(verdicts(res_batch), ["PASS", "BLOCK"])
+        self.assertEqual(res_batch["results"][1]["kind"], "entry")
+
+    def test_stale_quote_blocks_market_entry_but_allows_reducing_exit(self):
+        now = at(NOW)
+        old_quote = {"RELIANCE": now - datetime.timedelta(days=1)}
+        mkt_buy = {"variety": "regular", "exchange": "NSE", "tradingsymbol": "RELIANCE",
+                   "transaction_type": "BUY", "quantity": 50, "product": "MIS",
+                   "order_type": "MARKET", "validity": "DAY",
+                   "plan": {"stop": 990.0, "target": 1030.0}}
+        res_buy = check.check([mkt_buy], cfg(budget=100000), prices={"RELIANCE": 1000.0},
+                              price_times=old_quote, now=now)
+        self.assertEqual(verdicts(res_buy), ["BLOCK"])
+        self.assertIsNone(res_buy["results"][0]["entry_ref"])
+        self.assertIn("stale", reasons(res_buy))
+
+        # True position-reducing exit still passes with only a stale quote
+        pf = {"cash": 50000.0, "positions": [
+            {"tradingsymbol": "RELIANCE", "exchange": "NSE", "shares": 50,
+             "lots": [{"shares": 50, "product": "MIS", "cost": 50000.0}]}
+        ]}
+        mkt_exit = {"variety": "regular", "exchange": "NSE", "tradingsymbol": "RELIANCE",
+                    "transaction_type": "SELL", "quantity": 50, "product": "MIS",
+                    "order_type": "MARKET", "validity": "DAY"}
+        res_exit = check.check([mkt_exit], cfg(), portfolio=pf, prices={"RELIANCE": 1000.0},
+                               price_times=old_quote, now=at("2026-12-11 15:15"))
+        self.assertEqual(verdicts(res_exit), ["PASS"])
+        self.assertEqual(res_exit["results"][0]["kind"], "exit")
+        self.assertEqual(res_exit["results"][0]["entry_ref_from"], "stale price")
 
 
 if __name__ == "__main__":

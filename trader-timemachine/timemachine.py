@@ -79,6 +79,8 @@ HIST_BINS = 24
 COIN_FLIP = 0.05
 STRONG = 0.15
 MANY_NEITHER = 0.40
+DEFAULT_NO_ENTRIES_BEFORE = "09:30"
+DEFAULT_NO_ENTRIES_AFTER = "15:00"
 EPOCH = datetime.datetime(1970, 1, 1)
 IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
@@ -333,49 +335,86 @@ def pct(a, q):
     return a[min(len(a) - 1, int(q * len(a)))]
 
 
-def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=2, side="buy"):
-    """Monte Carlo replays of bars k+1..last."""
+def _eval_bar_step(op, hi, lo, cl, stop, sl_lim, target, long, outcome, exit_px, stop_trig, gapped):
+    """Advance one 5-min bar under Kite SL (stop-limit) + target LIMIT mechanics.
+    Accounts for opening gaps past the stop and non-fills when price stays beyond sl_lim."""
+    if outcome is not None:
+        return outcome, exit_px, stop_trig, gapped
+    if stop_trig:
+        if long and hi >= sl_lim:
+            return "stop", (op if op >= sl_lim else sl_lim), False, gapped
+        if not long and lo <= sl_lim:
+            return "stop", (op if op <= sl_lim else sl_lim), False, gapped
+        return None, None, True, gapped
+    if long:
+        if lo <= stop:
+            if op >= stop:
+                return "stop", stop, False, False
+            if op >= sl_lim:
+                return "stop", op, False, True
+            if hi >= sl_lim:
+                return "stop", sl_lim, False, True
+            return None, None, True, True
+        if hi >= target:
+            return "target", (op if op >= target else target), False, False
+    else:
+        if hi >= stop:
+            if op <= stop:
+                return "stop", stop, False, False
+            if op <= sl_lim:
+                return "stop", op, False, True
+            if lo <= sl_lim:
+                return "stop", sl_lim, False, True
+            return None, None, True, True
+        if lo <= target:
+            return "target", (op if op <= target else target), False, False
+    return None, None, False, gapped
+
+
+def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=2, side="buy", stop_limit=None):
+    """Monte Carlo replays of bars k+1..last, modeling SL-limit gap slippage and non-fills."""
     long = side == "buy"
     risk = (entry - stop) if long else (stop - entry)
     r_target = round(((target - entry) if long else (entry - target)) / risk, 4)
+    sl_lim = stop_limit if stop_limit is not None else sl_limit_price(stop, long, tick_for(entry))
 
     def slot(rng, i):
         return i if window == 0 else min(SESSION_BARS - 1, max(1, i + rng.randint(-window, window)))
 
     rng = random.Random(seed)
     choice = rng.choice
-    outcomes, closes, paths = [], [], []
+    outcomes, closes, Rs, paths = [], [], [], []
+    gap_cnt = unfilled_cnt = 0
     for n in range(replays):
         p = entry
-        outcome = None
+        outcome = exit_px = None
+        stop_trig = gapped = False
         keep = n < SAMPLE_PATHS
         path = [entry]
         for i in range(k + 1, last + 1):
             o, h, l, c = choice(pool[slot(rng, i)])
-            hi, lo, cl = p * h, p * l, p * c
-            if outcome is None:
-                if long:
-                    if lo <= stop:
-                        outcome = "stop"
-                    elif hi >= target:
-                        outcome = "target"
-                else:
-                    if hi >= stop:
-                        outcome = "stop"
-                    elif lo <= target:
-                        outcome = "target"
+            op, hi, lo, cl = p * o, p * h, p * l, p * c
+            outcome, exit_px, stop_trig, gapped = _eval_bar_step(
+                op, hi, lo, cl, stop, sl_lim, target, long, outcome, exit_px, stop_trig, gapped)
             p = cl
             if keep:
                 path.append(round(p, 2))
-        outcomes.append(outcome or "close")
+        if outcome is None and stop_trig:
+            outcome = "stop"
+            exit_px = p
+            unfilled_cnt += 1
+        elif outcome is None:
+            outcome = "close"
+            exit_px = p
+        if gapped:
+            gap_cnt += 1
+        outcomes.append(outcome)
         closes.append(p)
+        Rs.append(((exit_px - entry) if long else (entry - exit_px)) / risk)
         if keep:
             paths.append(path)
     cnt = {x: outcomes.count(x) for x in ("target", "stop", "close")}
-    green = sum(1 for o, p in zip(outcomes, closes)
-                if o == "target" or (o == "close" and (p > entry if long else p < entry)))
-    Rs = [r_target if o == "target" else -1.0 if o == "stop" else ((p - entry) if long else (entry - p)) / risk
-          for o, p in zip(outcomes, closes)]
+    green = sum(1 for r_val in Rs if r_val > 0)
     srt = sorted(closes)
     rng = random.Random(seed)
     choice = rng.choice
@@ -401,7 +440,9 @@ def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=
             bins[b] += 1
     return {
         "replays": replays, "seed": seed, "window": window, "bars_left": last - k,
+        "stop_limit": sl_lim,
         "p_target": round(cnt["target"] / replays, 4), "p_stop": round(cnt["stop"] / replays, 4),
+        "p_stop_gap": round(gap_cnt / replays, 4), "p_stop_unfilled": round(unfilled_cnt / replays, 4),
         "p_neither": round(cnt["close"] / replays, 4), "p_green": round(green / replays, 4),
         "median_close": round(pct(srt, 0.5), 2), "p5_close": round(pct(srt, 0.05), 2),
         "p95_close": round(pct(srt, 0.95), 2), "avg_R": round(statistics.mean(Rs), 3),
@@ -437,6 +478,17 @@ def tick_near(x, step=None):
     return round(round(x / step) * step, 2)
 
 
+def sl_limit_price(stop, long=True, step=None):
+    """Protective SL limit price (0.1% or 2 NSE ticks beyond trigger), matching trader-budget."""
+    t = step or tick_for(stop)
+    buf = max(2 * t, float(stop) * 0.001)
+    if long:
+        lim = tick_away(max(t, float(stop) - buf), True, t)
+        return lim if lim < stop else round(stop - t, 2)
+    lim = tick_away(float(stop) + buf, False, t)
+    return lim if lim > stop else round(stop + t, 2)
+
+
 def opening_range(D, n):
     rows = [D[i] for i in range(n)]
     return max(b["h"] for b in rows), min(b["l"] for b in rows)
@@ -454,13 +506,32 @@ def rule_stop(rule, oh, ol, entry, long):
 
 
 def history_replay(sessions, rule, last, side="buy"):
-    """The plan's rule on every past full NSE session."""
+    """The plan's live rule (including entry window, volume filter, and SL-limit gaps) on past full sessions."""
     long = side == "buy"
     n = rule["or_minutes"] // 5
+    before_min = parse_clock(rule.get("no_entries_before") or DEFAULT_NO_ENTRIES_BEFORE, "no_entries_before")
+    after_min = parse_clock(rule.get("no_entries_after") or DEFAULT_NO_ENTRIES_AFTER, "no_entries_after")
+    min_vx = rule.get("min_volume_x")
     trades = []
+    gap_cnt = unfilled_cnt = 0
     for d, D in sessions:
+        if any(D[j].get("filled") for j in range(n)):
+            continue
         oh, ol = opening_range(D, n)
-        kk = next((i for i in range(n, last + 1) if (D[i]["c"] > oh if long else D[i]["c"] < ol)), None)
+        avg_vol = (sum(D[j].get("v", 0) for j in range(n)) / float(n)) if n else 0.0
+        kk = None
+        for i in range(n, last):
+            close_min = OPEN_MIN + 5 * (i + 1)
+            if close_min < before_min or close_min > after_min:
+                continue
+            if not (D[i]["c"] > oh if long else D[i]["c"] < ol):
+                continue
+            if min_vx:
+                vx = (D[i].get("v", 0) / avg_vol) if avg_vol > 0 else 0.0
+                if vx < min_vx:
+                    continue
+            kk = i
+            break
         if kk is None:
             continue
         e = tick_near(D[kk]["c"])
@@ -469,24 +540,38 @@ def history_replay(sessions, rule, last, side="buy"):
         if risk <= 0:
             continue
         step = tick_for(e)
+        sl_lim = sl_limit_price(s, long, step)
         t = tick_near(e + rule["target_r"] * risk, step) if long else tick_near(e - rule["target_r"] * risk, step)
-        oc = None
+        oc = exit_px = None
+        stop_trig = gapped = unfilled = False
         for b in D[kk + 1:last + 1]:
-            if (b["l"] <= s) if long else (b["h"] >= s):
-                oc = "stop"
-                break
-            if (b["h"] >= t) if long else (b["l"] <= t):
-                oc = "target"
+            op = b.get("o", b["c"])
+            oc, exit_px, stop_trig, gapped = _eval_bar_step(
+                op, b["h"], b["l"], b["c"], s, sl_lim, t, long, oc, exit_px, stop_trig, gapped)
+            if oc is not None:
                 break
         cl = D[last]["c"]
-        R = ((t - e) if long else (e - t)) / risk if oc == "target" else -1.0 if oc == "stop" else \
-            ((cl - e) if long else (e - cl)) / risk
-        trades.append({"date": d, "time": clock12(OPEN_MIN + 5 * (kk + 1)), "entry": e, "stop": s, "target": t,
-                       "outcome": oc or "close", "R": round(R, 2)})
+        if oc is None and stop_trig:
+            oc = "stop"
+            exit_px = cl
+            unfilled = True
+            unfilled_cnt += 1
+        elif oc is None:
+            oc = "close"
+            exit_px = cl
+        if gapped:
+            gap_cnt += 1
+        R = ((exit_px - e) if long else (e - exit_px)) / risk
+        row = {"date": d, "time": clock12(OPEN_MIN + 5 * (kk + 1)), "entry": e, "stop": s,
+               "stop_limit": sl_lim, "target": t, "outcome": oc, "R": round(R, 2)}
+        if unfilled:
+            row["stop_unfilled"] = True
+        trades.append(row)
     return {
         "sessions": len(sessions), "triggered": len(trades),
         "target": sum(1 for x in trades if x["outcome"] == "target"),
         "stop": sum(1 for x in trades if x["outcome"] == "stop"),
+        "stop_gap": gap_cnt, "stop_unfilled": unfilled_cnt,
         "close": sum(1 for x in trades if x["outcome"] == "close"),
         "green": sum(1 for x in trades if x["R"] > 0),
         "avg_R": round(statistics.mean(x["R"] for x in trades), 3) if trades else None,
@@ -507,6 +592,16 @@ def _num(v, what):
 
 
 def load_plan(a, now_utc):
+    cfg = {}
+    cfg_path = getattr(a, "config", None)
+    if cfg_path and os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, encoding="utf-8") as fh:
+                doc = json.load(fh)
+            if isinstance(doc, dict):
+                cfg = doc
+        except ValueError as e:
+            raise TMError("%s is not valid JSON: %s" % (cfg_path, e))
     if a.symbol:
         missing = [f for f in ("entry", "stop", "target", "entry_time") if getattr(a, f) is None]
         if missing:
@@ -514,6 +609,9 @@ def load_plan(a, now_utc):
         raw = {"symbol": a.symbol, "side": a.side, "date": a.date or to_ist(now_utc).date().isoformat(),
                "entry": a.entry, "stop": a.stop, "target": a.target, "entry_time": a.entry_time,
                "setup": a.setup, "opening_range": {"minutes": a.or_minutes}, "stop_rule": a.stop_rule,
+               "no_entries_before": getattr(a, "no_entries_before", None) or cfg.get("no_entries_before"),
+               "no_entries_after": getattr(a, "no_entries_after", None) or cfg.get("no_entries_after"),
+               "min_volume_x": getattr(a, "min_volume_x", None),
                "interval": "5m"}
         src = "flags"
     else:
@@ -527,6 +625,17 @@ def load_plan(a, now_utc):
             raise TMError("%s is not valid JSON: %s" % (a.plan, e))
         if not isinstance(raw, dict):
             raise TMError("%s is not a plan" % a.plan)
+        raw = dict(raw)
+        if getattr(a, "no_entries_before", None):
+            raw["no_entries_before"] = a.no_entries_before
+        elif not raw.get("no_entries_before") and cfg.get("no_entries_before"):
+            raw["no_entries_before"] = cfg["no_entries_before"]
+        if getattr(a, "no_entries_after", None):
+            raw["no_entries_after"] = a.no_entries_after
+        elif not raw.get("no_entries_after") and cfg.get("no_entries_after"):
+            raw["no_entries_after"] = cfg["no_entries_after"]
+        if getattr(a, "min_volume_x", None) is not None:
+            raw["min_volume_x"] = a.min_volume_x
         src = a.plan
     return normalize_plan(raw, src)
 
@@ -582,12 +691,20 @@ def normalize_plan(raw, src="flags"):
     if or_min < 5 or or_min % 5 or or_min >= SESSION_BARS * 5:
         raise TMError("opening_range.minutes must be a multiple of 5 (got %s)" % or_min)
     risk = (entry - stop) if long else (stop - entry)
+    no_before = clock24(parse_clock(raw.get("no_entries_before") or DEFAULT_NO_ENTRIES_BEFORE, "no_entries_before"))
+    no_after = clock24(parse_clock(raw.get("no_entries_after") or DEFAULT_NO_ENTRIES_AFTER, "no_entries_after"))
+    min_vx = None
+    if raw.get("min_volume_x") is not None:
+        min_vx = _num(raw["min_volume_x"], "min_volume_x")
+    sl_lim = _num(raw["stop_limit"], "stop_limit") if raw.get("stop_limit") is not None else sl_limit_price(
+        stop, long, tick_for(entry))
     return {
         "exchange": "NSE", "symbol": sym, "side": side, "date": date, "setup": str(raw.get("setup") or "orb"),
         "entry": entry, "entry_time": clock12(OPEN_MIN + 5 * (k + 1)), "entry_bar": k,
-        "stop": stop, "target": target, "risk_per_share": round(risk, 2),
+        "stop": stop, "stop_limit": sl_lim, "target": target, "risk_per_share": round(risk, 2),
         "target_r": round(((target - entry) if long else (entry - target)) / risk, 2),
         "opening_range": dict(orng, minutes=or_min) if isinstance(orng, dict) else {"minutes": or_min},
+        "no_entries_before": no_before, "no_entries_after": no_after, "min_volume_x": min_vx,
         "stop_rule": str(raw.get("stop_rule") or "auto"), "interval": "5m",
         "flat_by": raw.get("flat_by"), "from": src,
     }
@@ -600,7 +717,11 @@ def resolve_rule(plan, entry_day):
     n = plan["opening_range"]["minutes"] // 5
     rule = {"setup": "orb", "or_minutes": plan["opening_range"]["minutes"], "stop_rule": plan["stop_rule"],
             "target_r": plan["target_r"],
+            "no_entries_before": plan.get("no_entries_before") or DEFAULT_NO_ENTRIES_BEFORE,
+            "no_entries_after": plan.get("no_entries_after") or DEFAULT_NO_ENTRIES_AFTER,
             "stop_pct": round(100.0 * plan["risk_per_share"] / plan["entry"], 4)}
+    if plan.get("min_volume_x") is not None:
+        rule["min_volume_x"] = plan["min_volume_x"]
     far = "or_low" if long else "or_high"
     if rule["stop_rule"] == "auto":
         rule["stop_rule"] = "pct"
@@ -638,13 +759,31 @@ def lean(mc):
 
 def verdict(mc):
     pt, ps = mc["p_target"], mc["p_stop"]
+    pn = mc.get("p_neither", max(0.0, 1.0 - pt - ps))
+    avg = mc.get("avg_R")
     lv = lean(mc)
     if lv is None:
-        return "No replay reached the target or the stop by %s: the price at %s decides every one." % (
-            _until12(mc), _until12(mc))
+        avg_s = (" (average %+.2fR across all replays)" % avg) if avg is not None else ""
+        return "No replay reached the target or the stop by %s: the price at %s decides every one%s." % (
+            _until12(mc), _until12(mc), avg_s)
     d, share, even = lv
+    resolved = pt + ps
     r = mc.get("r_at_target") or 1.0
     one_r = abs(r - 1.0) < 0.005
+    # When timeouts dominate (>= 50%) or overall expectancy across all paths opposes the conditional barrier
+    # split, lead with overall expectancy so a small resolved subset never claims an opposite edge.
+    disagrees = avg is not None and ((d >= COIN_FLIP and avg <= 0) or (d <= -COIN_FLIP and avg >= 0))
+    if avg is not None and (disagrees or pn >= 0.50):
+        cond = ("conditional on the %.0f %% that hit a barrier: target first %.1f %% vs stop first %.1f %%"
+                % (100 * resolved, 100 * pt, 100 * ps))
+        if abs(avg) < 0.05:
+            return ("Close to break-even across all replays (avg %+.2fR by %s; %.1f %% hit neither; %s)."
+                    % (avg, _until12(mc), 100 * pn, cond))
+        if avg < 0:
+            return ("Negative expectancy across all replays (avg %+.2fR by %s): %.1f %% hit neither at %s (%s)."
+                    % (avg, _until12(mc), 100 * pn, _until12(mc), cond))
+        return ("Positive expectancy across all replays (avg %+.2fR by %s): %.1f %% hit neither at %s (%s)."
+                % (avg, _until12(mc), 100 * pn, _until12(mc), cond))
     if abs(d) < COIN_FLIP:
         head = "Close to a coin flip" if one_r else "Close to break-even"
     elif abs(d) < STRONG:
@@ -652,10 +791,14 @@ def verdict(mc):
     else:
         head = "Strongly toward the target" if d > 0 else "Strongly toward the stop"
     odds = "target first %.1f %% vs stop first %.1f %%" % (100 * pt, 100 * ps)
+    avg_tail = (", avg %+.2fR across all replays" % avg) if avg is not None else ""
+    if one_r and pn <= 0.005:
+        return "%s: %s%s." % (head, odds, avg_tail)
     if one_r:
-        return "%s: %s." % (head, odds)
+        return ("%s (%s; %.0f %% conditional share of the %.0f %% that hit a barrier%s)."
+                % (head, odds, 100 * share, 100 * resolved, avg_tail))
     return ("%s: at %gR the target has to come first in %.0f %% of the replays that hit one side; "
-            "it did in %.0f %% (%s)." % (head, round(r, 2), 100 * even, 100 * share, odds))
+            "it did in %.0f %% (%s%s)." % (head, round(r, 2), 100 * even, 100 * share, odds, avg_tail))
 
 
 def verdict_notes(mc):
@@ -664,10 +807,13 @@ def verdict_notes(mc):
     if pn > MANY_NEITHER and lean(mc) is not None:
         notes.append("%.1f %% of the replays hit neither by %s; the price at %s decides those."
                      % (100 * pn, _until12(mc), _until12(mc)))
-    lv = lean(mc)
-    avg = mc.get("avg_R")
-    if lv and abs(lv[0]) >= COIN_FLIP and avg is not None and avg != 0 and (avg > 0) != (lv[0] > 0):
-        notes.append("Average R is %+.3f all the same: the replays that hit neither pull it the other way." % avg)
+    pu = mc.get("p_stop_unfilled", 0)
+    pg = mc.get("p_stop_gap", 0)
+    if pu > 0:
+        notes.append("%.2f %% of replays gapped and stayed past the SL limit (\u20b9%.2f), leaving the stop-limit "
+                     "unfilled until %s." % (100 * pu, mc.get("stop_limit") or 0.0, _until12(mc)))
+    elif pg > 0:
+        notes.append("%.2f %% of replays gapped through the stop trigger and filled worse than -1R." % (100 * pg))
     return notes
 
 
@@ -713,7 +859,8 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
         raise TMError("only %d full NSE session(s) of %s before %s in the data; the time machine needs at least %d"
                       % (len(sessions), sym, plan["date"], MIN_SESSIONS))
     pool = build_pool(sessions)
-    mc = simulate(pool, plan["entry"], plan["stop"], plan["target"], k, last, replays, seed, window, plan["side"])
+    mc = simulate(pool, plan["entry"], plan["stop"], plan["target"], k, last, replays, seed, window, plan["side"],
+                  plan.get("stop_limit"))
     mc = dict(mc, until=clock24(until_min), pool_sessions=len(sessions), pool_from=sessions[0][0],
               pool_to=sessions[-1][0],
               band_times=[clock24(OPEN_MIN + 5 * (j + 1)) for j in range(k, last + 1)])
@@ -777,8 +924,8 @@ def report(doc):
         "",
         "  Price at %s: median \u20b9%.2f, 90 %% of replays between \u20b9%.2f and \u20b9%.2f."
         % (until, m["median_close"], m["p5_close"], m["p95_close"]),
-        "  Average R: %+.3f (R = the \u20b9%.2f risk: %sR at the target, -1R at the stop, before charges)."
-        % (m["avg_R"], p["risk_per_share"], ("+%g" % m["r_at_target"]), ),
+        "  Average R: %+.3f (R = the \u20b9%.2f risk: %sR at target, SL limit \u20b9%.2f with gap/non-fill slippage modeled, before charges)."
+        % (m["avg_R"], p["risk_per_share"], ("+%g" % m["r_at_target"]), m.get("stop_limit") or p["stop"]),
         "",
     ]
     if h.get("rule"):
@@ -786,13 +933,20 @@ def report(doc):
         stop_words = {"or_mid": "opening-range midpoint", "or_low": "opening-range low",
                       "or_high": "opening-range high"}.get(ru["stop_rule"],
                                                            "%.2f %% from the entry" % ru.get("stop_pct", 0))
+        win_words = ", entries %s-%s IST" % (ru.get("no_entries_before", "09:30"),
+                                             ru.get("no_entries_after", "15:00"))
+        if ru.get("min_volume_x"):
+            win_words += ", >= %.2fx range volume" % ru["min_volume_x"]
         if h["triggered"]:
-            lines.append("History: the same rule (%d-min opening range, stop at the %s, %gR target) on each of "
-                         "those %d real sessions fired %d times: %d target, %d stop, %d neither. Average R %+.3f."
-                         % (ru["or_minutes"], stop_words, ru["target_r"], h["sessions"], h["triggered"],
-                            h["target"], h["stop"], h["close"], h["avg_R"]))
+            lines.append("History: the same rule (%d-min opening range%s, stop at the %s, %gR target) on each of "
+                         "those %d real sessions fired %d times: %d target, %d stop%s, %d neither. Average R %+.3f."
+                         % (ru["or_minutes"], win_words, stop_words, ru["target_r"], h["sessions"], h["triggered"],
+                            h["target"], h["stop"],
+                            (" (%d unfilled past SL limit)" % h["stop_unfilled"]) if h.get("stop_unfilled") else "",
+                            h["close"], h["avg_R"]))
         else:
-            lines.append("History: the same rule never fired in those %d sessions." % h["sessions"])
+            lines.append("History: the same rule (%d-min opening range%s) never fired in those %d sessions."
+                         % (ru["or_minutes"], win_words, h["sessions"]))
     else:
         lines.append("History: " + h.get("note", "skipped."))
     lines += ["", doc["verdict"]] + list(doc.get("verdict_notes") or []) + [""]
@@ -923,6 +1077,10 @@ def main(argv=None):
         p.add_argument("--setup", default="orb")
         p.add_argument("--or-minutes", type=int, default=15)
         p.add_argument("--stop-rule", default="auto", choices=["auto", "or_mid", "or_low", "or_high", "pct"])
+        p.add_argument("--config", default="trader/config.json", help="optional config for entry window defaults")
+        p.add_argument("--no-entries-before", help="earliest IST entry time for history replay (default 09:30)")
+        p.add_argument("--no-entries-after", help="latest IST entry time for history replay (default 15:00)")
+        p.add_argument("--min-volume-x", type=float, help="trigger volume threshold vs opening range for history")
         p.add_argument("--replays", type=int, default=10000)
         p.add_argument("--seed", type=int, default=19)
         p.add_argument("--window", type=int, default=2, help="draw from the same time of day +- this many bars")

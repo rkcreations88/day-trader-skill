@@ -391,9 +391,12 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     if target <= ref:
         raise SizeError("the target %s is not above the entry %s: the move has already happened. "
                         "Skip it or make a new plan with trader-exit" % (_price(target), _price(ref)))
+    sl_lim = sl_limit_price(stop, tick)
     risk_p = int(round((ref - stop) * 100))
+    worst_risk_p = int(round((ref - sl_lim) * 100))
     reward_p = int(round((target - ref) * 100))
     risk = risk_p / 100.0
+    worst_risk = worst_risk_p / 100.0
 
     cash_buffer = round(budget * buf_pct / 100.0, 2)
     available = budget - cash_buffer
@@ -406,8 +409,9 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     limits = []
     max_loss = _f(c.get("max_loss_per_trade_inr"))
     if max_loss:
-        limits.append({"name": "max loss", "inr": max_loss, "per": risk, "shares": shares_for(max_loss, risk),
-                       "how": "%s max loss / %s risk a share" % (money(max_loss), money(risk))})
+        limits.append({"name": "max loss", "inr": max_loss, "per": worst_risk,
+                       "shares": shares_for(max_loss, worst_risk),
+                       "how": "%s max loss / %s SL-limit risk a share" % (money(max_loss), money(worst_risk))})
     cap_pct = _f(c.get("max_position_pct"))
     if cap_pct:
         cap = round(budget * cap_pct / 100.0, 2)
@@ -425,11 +429,12 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     for l in limits:
         l["binds"] = l["name"] == bound[0]
     cost = round(qty * ref, 2)
-    loss = round(qty * risk_p / 100.0, 2)
+    trigger_loss = round(qty * risk_p / 100.0, 2)
+    loss = round(qty * worst_risk_p / 100.0, 2)
     gross_gain = round(qty * reward_p / 100.0, 2)
     product = str(plan.get("product") or c.get("product") or "MIS").upper()
 
-    charges_at_stop = indian_charges(ref, stop, qty, product) if qty > 0 else None
+    charges_at_stop = indian_charges(ref, sl_lim, qty, product) if qty > 0 else None
     charges_at_target = indian_charges(ref, target, qty, product) if qty > 0 else None
     charges_flat = indian_charges(ref, ref, qty, product) if qty > 0 else None
     net_max_loss = round(loss + charges_at_stop["total"], 2) if charges_at_stop else 0.0
@@ -439,9 +444,10 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     refusal = None
     if qty == 0:
         if bound[0] == "max loss":
-            refusal = ("one share risks %s (entry %s minus stop %s), more than your %s max loss per trade. "
-                       "No order. Skip this trade, or plan a closer stop with trader-exit."
-                       % (money(risk), money(ref), money(stop), money(max_loss)))
+            refusal = ("one share risks up to %s if the SL fills at its %s limit (entry %s, trigger %s), "
+                       "more than your %s max loss per trade. No order. Skip this trade, or plan a closer "
+                       "stop with trader-exit."
+                       % (money(worst_risk), money(sl_lim), money(ref), money(stop), money(max_loss)))
         else:
             refusal = ("one share of %s costs %s, more than your %s limit (%s). No order."
                        % (sym, money(ref), bound[0], limits[[l["name"] for l in limits].index(bound[0])]["how"]))
@@ -456,15 +462,17 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "exchange": "NSE", "product": product,
         "symbol": sym, "side": "BUY", "setup": plan.get("setup", ""), "date": plan.get("date"),
         "entry_time": plan.get("entry_time", ""), "entry_plan": round_tick(entry_plan, tick), "tick_size": tick,
-        "entry": ref, "entry_from": ref_from, "stop": stop, "target": target,
-        "risk_per_share": risk, "reward_risk": round(reward_p / float(risk_p), 2),
+        "entry": ref, "entry_from": ref_from, "stop": stop, "stop_limit": sl_lim, "target": target,
+        "risk_per_share": risk, "worst_risk_per_share": worst_risk,
+        "reward_risk": round(reward_p / float(risk_p), 2),
         "net_reward_risk": net_rr, "net_max_loss": net_max_loss, "net_target_profit": net_target_profit,
         "charges_at_stop": charges_at_stop, "charges_at_target": charges_at_target, "charges_flat": charges_flat,
         "breakeven": charges_flat["breakeven"] if charges_flat else ref,
         "stop_label": plan.get("stop_label", ""), "target_label": plan.get("target_label", ""),
         "budget": budget, "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer, "cash_available": available,
         "max_loss_per_trade_inr": max_loss, "limits": limits, "qty": qty, "bound_by": bound[0],
-        "cost": cost, "max_loss": loss, "flat_by": plan.get("flat_by") or c.get("flat_by"),
+        "cost": cost, "trigger_max_loss": trigger_loss, "max_loss": loss,
+        "flat_by": plan.get("flat_by") or c.get("flat_by"),
         "order_type": "LIMIT" if limit is not None else "MARKET", "refusal": refusal,
     }
 
@@ -474,6 +482,8 @@ def kite_order(s):
     if s["refusal"] or s["qty"] <= 0:
         return None
     qty = int(s["qty"])
+    sl_lim = s.get("stop_limit") or sl_limit_price(s["stop"], s.get("tick_size"))
+    w_risk = s.get("worst_risk_per_share") or s["risk_per_share"]
     o = {
         "variety": "regular",
         "exchange": "NSE",
@@ -487,12 +497,12 @@ def kite_order(s):
     if s["order_type"] == "LIMIT":
         o["price"] = s["entry"]
     setup = SETUP_WORDS.get(s["setup"], s["setup"] or "day trade")
-    why = ("%s on NSE:%s: %d shares (%s), bound by your %s (%d x %s = %s gross, %s net incl. charges at stop)"
+    why = ("%s on NSE:%s: %d shares (%s), bound by your %s (%d x %s = %s gross, %s net incl. charges at SL limit)"
            % (setup, s["symbol"], qty, s["product"],
               {"max loss": "%s max loss per trade" % money(s["max_loss_per_trade_inr"] or 0),
                "position cap": "position cap", "max order": "max order",
                "cash": "cash after buffer"}[s["bound_by"]],
-              qty, money(s["risk_per_share"]), money(s["max_loss"]), money(s["net_max_loss"])))
+              qty, money(w_risk), money(s["max_loss"]), money(s["net_max_loss"])))
     o["stop_loss"] = {
         "variety": "regular",
         "exchange": "NSE",
@@ -503,7 +513,7 @@ def kite_order(s):
         "order_type": "SL",
         "validity": "DAY",
         "trigger_price": s["stop"],
-        "price": sl_limit_price(s["stop"], s.get("tick_size")),
+        "price": sl_lim,
     }
     o["take_profit"] = {
         "variety": "regular",
@@ -519,12 +529,14 @@ def kite_order(s):
     o["charges"] = s["charges_at_target"]
     o["why"] = why
     o["plan"] = {
-        "entry": s["entry"], "stop": s["stop"], "target": s["target"],
-        "risk_per_share": s["risk_per_share"], "max_loss": s["max_loss"],
-        "net_max_loss": s["net_max_loss"], "net_reward_risk": s["net_reward_risk"],
-        "breakeven": s["breakeven"], "setup": s["setup"],
-        "entry_time": s["entry_time"], "flat_by": s["flat_by"],
+        "entry": s["entry"], "stop": s["stop"], "stop_limit": sl_lim, "target": s["target"],
+        "risk_per_share": s["risk_per_share"], "worst_risk_per_share": w_risk,
+        "max_loss": s["max_loss"], "net_max_loss": s["net_max_loss"],
+        "net_reward_risk": s["net_reward_risk"], "breakeven": s["breakeven"],
+        "setup": s["setup"], "entry_time": s["entry_time"], "flat_by": s["flat_by"],
     }
+    if s.get("date"):
+        o["plan"]["date"] = s["date"]
     return o
 
 
@@ -534,15 +546,17 @@ def plan_report(s, order, notes=()):
     lines.append("NSE:%s BUY (%s), %s, entry %s%s" % (
         s["symbol"], s["product"], setup, money(s["entry_plan"]),
         (" at " + s["entry_time"] + " IST") if s["entry_time"] else ""))
-    lines.append("Stop %s%s. Target %s%s." % (
+    lines.append("Stop %s%s (SL limit %s). Target %s%s." % (
         money(s["stop"]), (": " + s["stop_label"]) if s["stop_label"] else "",
+        money(s["stop_limit"]),
         money(s["target"]), (": " + s["target_label"]) if s["target_label"] else ""))
     for n in notes:
         lines.append(n)
     src = {"plan": "the plan's entry", "price": "the latest price, above the plan's entry",
            "limit": "your limit price"}[s["entry_from"]]
-    lines.append("Sized at %s (%s). Risk %s/share. Gross R:R %.2f."
-                 % (money(s["entry"]), src, money(s["risk_per_share"]), s["reward_risk"]))
+    lines.append("Sized at %s (%s). Trigger risk %s/share (%s/share at SL limit). Gross R:R %.2f."
+                 % (money(s["entry"]), src, money(s["risk_per_share"]),
+                    money(s["worst_risk_per_share"]), s["reward_risk"]))
     lines.append("")
     lines.append("Limits (whole NSE shares; the smallest one wins):")
     for l in s["limits"]:
@@ -556,8 +570,10 @@ def plan_report(s, order, notes=()):
     ch = s["charges_at_target"]
     cs = s["charges_at_stop"]
     lines.append("Size: %d shares of NSE:%s = %s at %s." % (s["qty"], s["symbol"], money(s["cost"]), money(s["entry"])))
-    lines.append("Gross max loss at stop: %d x %s = %s. Net max loss incl. charges: %s."
-                 % (s["qty"], money(s["risk_per_share"]), money(s["max_loss"]), money(s["net_max_loss"])))
+    lines.append("Conditional max loss if SL fills at limit %s: %d x %s = %s gross (%s at trigger %s). "
+                 "Net max loss incl. charges: %s."
+                 % (money(s["stop_limit"]), s["qty"], money(s["worst_risk_per_share"]), money(s["max_loss"]),
+                    money(s["trigger_max_loss"]), money(s["stop"]), money(s["net_max_loss"])))
     lines.append("Exact Indian %s round-trip charges (at target): %s "
                  "(brokerage %s, STT %s, NSE txn %s, SEBI %s, stamp %s, GST %s%s)."
                  % (s["product"], money(ch["total"]), money(ch["brokerage"]), money(ch["stt"]),
@@ -566,8 +582,9 @@ def plan_report(s, order, notes=()):
     lines.append("Breakeven price: %s (+%s/share). Net R:R after charges: %.2f (at stop charges %s)."
                  % (money(s["breakeven"]), money(s["charges_flat"]["points_to_breakeven"]),
                     s["net_reward_risk"], money(cs["total"])))
-    lines.append("A stop is an order, not a guarantee: a gap, circuit lock or fast market can fill below %s."
-                 % money(s["stop"]))
+    lines.append("A stop-limit is conditional, not guaranteed: if price gaps or circuit-locks below %s, "
+                 "the SL does not fill and loss can exceed %s until you exit."
+                 % (money(s["stop_limit"]), money(s["max_loss"])))
     lines.append("")
     lines.append("Proposed NSE / Kite order (nothing has been placed):")
     how = "LIMIT %s" % money(order["price"]) if order["order_type"] == "LIMIT" else "MARKET"

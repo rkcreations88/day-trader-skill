@@ -717,10 +717,17 @@ def orb_window(now_utc, at, or_minutes, until, explicit_day=None):
     return day, cutoff
 
 
+def _stage1_breakout_pct(bars, n_range):
+    top = max(b["c"] for b in bars[:n_range])
+    best = max(b["c"] for b in bars[n_range:])
+    return (best / top - 1.0) if top > 0 else 0.0
+
+
 def scan_orb(stage1, symbols, day, cutoff, or_minutes, min_price=0.0, min_volume=0, confirm=None,
              max_confirm=None):
-    """stage1 = {SYM: series} with closes (spark or v8). confirm(sym) -> series with highs/lows.
-    Returns (hits, counts, failed {sym: why})."""
+    """stage1 = {SYM: series} with closes (spark or v8). confirm(sym) -> series with highs/lows/volumes.
+    Never uses snapshot regularMarketVolume to pass or rank an as-of cutoff when per-bar volume is absent;
+    marks liquidity unknown until Stage 2 chart data confirms completed-bar volume through cutoff."""
     n_range = or_minutes // BAR_MIN
     counts = {"requested": len(symbols), "fetched": 0, "unusable": 0, "illiquid": 0, "scanned": 0,
               "candidates": 0, "confirmed": 0, "unconfirmed": 0}
@@ -734,20 +741,33 @@ def scan_orb(stage1, symbols, day, cutoff, or_minutes, min_price=0.0, min_volume
         if not usable(bars, day, cutoff, n_range):
             counts["unusable"] += 1
             continue
-        vol = sum(b["v"] for b in bars) if s.get("v") else (s.get("meta") or {}).get("regularMarketVolume") or 0
-        if bars[-1]["c"] < min_price or vol < min_volume:
+        if bars[-1]["c"] < min_price:
+            counts["illiquid"] += 1
+            continue
+        has_bar_vol = s.get("v") is not None
+        vol1 = sum(b["v"] for b in bars) if has_bar_vol else None
+        if vol1 is not None:
+            if vol1 < min_volume:
+                counts["illiquid"] += 1
+                continue
+        elif min_volume > 0 and confirm is None:
+            # Spark-only series without Stage 2 chart cannot verify cutoff volume without snapshot look-ahead.
             counts["illiquid"] += 1
             continue
         counts["scanned"] += 1
         if orb_candidate(bars, n_range):
-            cands.append((sym, bars, bars[-1]["c"] * vol))
+            rank_key = (1, bars[-1]["c"] * vol1, _stage1_breakout_pct(bars, n_range)) if vol1 is not None \
+                else (0, _stage1_breakout_pct(bars, n_range), 0.0)
+            cands.append((sym, bars, vol1, rank_key))
     counts["candidates"] = len(cands)
     if confirm is not None and max_confirm and len(cands) > max_confirm:
-        cands.sort(key=lambda x: -x[2])
-        counts["unconfirmed"] = len(cands) - max_confirm
-        cands = cands[:max_confirm]
-    for sym, bars, _ in cands:
+        cands.sort(key=lambda x: (-x[3][0], -x[3][1], -x[3][2], x[0]))
+    for sym, bars, vol1, _ in cands:
+        if confirm is not None and max_confirm and counts["confirmed"] >= max_confirm:
+            counts["unconfirmed"] += 1
+            continue
         full = bars
+        vol_at_cutoff = vol1
         if confirm is not None:
             try:
                 s2 = confirm(sym)
@@ -758,9 +778,17 @@ def scan_orb(stage1, symbols, day, cutoff, or_minutes, min_price=0.0, min_volume
             if not usable(full, day, cutoff, n_range):
                 failed[sym] = "the v8 chart has a missing bar"
                 continue
+            vol_at_cutoff = sum(b["v"] for b in full) if s2.get("v") is not None else None
+            if min_volume > 0 and (vol_at_cutoff is None or vol_at_cutoff < min_volume):
+                counts["illiquid"] += 1
+                if vol1 is None:
+                    counts["scanned"] = max(0, counts["scanned"] - 1)
+                continue
         counts["confirmed"] += 1
         h = orb_hit(full, n_range)
         if h:
+            if vol_at_cutoff is not None:
+                h["volume"] = int(vol_at_cutoff)
             hits.append(dict({"symbol": sym, "setups": ["orb"]}, **h))
     hits.sort(key=lambda x: (x["_t"], x["symbol"]))
     for h in hits:

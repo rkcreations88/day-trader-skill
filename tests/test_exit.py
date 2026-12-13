@@ -117,11 +117,11 @@ class Cli(unittest.TestCase):
 
     def test_entry_to_plan_atr_show_and_refusals(self):
         # End-to-end: trader-entry writes trader/entry.json -> trader-exit reads it
-        rc_e, _, err_e = run(entryp, ["check", "RELIANCE", "--offline", REL_5M,
+        rc_e, _, err_e = run(entryp, ["check", "RELIANCE", "--offline", REL_5M, "--min-volume-x", "1.5",
                                       "--now", "2026-12-11 10:00", "--write", "trader/entry.json"])
         self.assertEqual(rc_e, 0, err_e)
 
-        # ATR stop from offline 5m NSE bars
+        # ATR stop from offline 5m NSE bars carries entry window and min_volume_x into plan.json
         rc_atr, out_atr, err_atr = run(exitp, [
             "plan", "--from", "trader/entry.json", "--stop", "atr:1.5", "--target", "2R",
             "--offline", REL_5M, "--now", "2026-12-11 10:01", "--write", "trader/plan.json", "--json",
@@ -132,6 +132,8 @@ class Cli(unittest.TestCase):
         self.assertEqual(doc["atr_bars"], 9)  # bars 0..8
         self.assertLess(doc["stop"], doc["entry"])
         self.assertEqual(doc["reward_risk"], 2.0)
+        self.assertEqual((doc["no_entries_before"], doc["no_entries_after"], doc["min_volume_x"]),
+                         ("09:30", "15:00", 1.5))
 
         # show subcommand on current day and next day (stale note)
         rc_s, out_s, err_s = run(exitp, ["show", "--plan", "trader/plan.json", "--now", "2026-12-11 10:05"])

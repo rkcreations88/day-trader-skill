@@ -41,12 +41,13 @@ python3 "${CLAUDE_SKILL_DIR}/check.py" --now "2026-12-11 10:00"  # pin the clock
 | `trader/portfolio.json` | cash and holdings; if missing, fresh account funded with `budget` |
 | `trader/prices.json` | fresh Yahoo `.NS` quotes (<15 min) for risk checks |
 | `trader/state/broker.json` | orders placed today (duplicates, trades/day, daily loss) |
-| `trader/state/risk.json` | PASS / BLOCK verdicts with `KITE_FIELDS` fingerprint |
+| `trader/state/risk.json` | PASS / BLOCK verdicts bound to `KITE_FIELDS` + `plan` fingerprint, mode/config, freshness, and account state |
 
 ## Entries vs. Exits
 
 An **entry** opens or adds to a position (`BUY`, or `SELL` going short). An
-**exit** reduces what you hold. Getting out must always be possible: an exit
+**exit** reduces what you hold in the matching `exchange` and `product`
+(`MIS` vs `CNC`). Getting out must always be possible: an exit
 is checked for format, asset and short sales only. Every other rule turns
 into a warning for an exit, never a BLOCK.
 
@@ -61,8 +62,9 @@ into a warning for an exit, never a BLOCK.
 | size | (entries) under `min_order_inr` or over `max_order_inr` |
 | position | (entries) exceeds `max_position_pct` of account |
 | cash | (entries) dips into `cash_buffer_pct` or requires margin (`allow_margin` false) |
-| stop | (entries) missing stop while `require_stop` is true, or stop on wrong side of entry |
-| loss | (entries) `qty x (entry - stop)` over `max_loss_per_trade_inr` (also warns if net loss incl. Indian charges exceeds limit) |
+| stop | (entries) missing stop while `require_stop` is true, stop on wrong side of entry, or SL limit on wrong side of trigger |
+| loss | (entries) conditional worst-fill loss `qty x abs(entry - sl_limit)` over `max_loss_per_trade_inr` (also warns if net loss incl. Indian charges exceeds limit; notes non-fill risk on gaps/circuit locks) |
+| price | (entries) `MARKET` entry without a fresh (<15m) quote or same-day plan entry (stale quotes are never used to approve new market entries) |
 | reward:risk | (entries) gross R:R under `min_reward_risk` (also warns if net R:R after exact Indian charges drops below minimum) |
 | daily loss | (entries) today's entries' max loss + this order over `max_daily_loss_inr` |
 | trades / orders | (entries) exceeds `max_trades_per_day` or `max_orders_per_day` |

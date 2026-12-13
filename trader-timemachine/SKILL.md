@@ -58,17 +58,21 @@ bars), `--offline FILE` (saved Yahoo `.NS` chart JSON), `--now "2026-12-11 10:00
    previous close (reported). Special sessions (such as Diwali Muhurat
    Trading), bigger gaps and today are left out.
 2. **One replay.** Starts at entry. For each remaining 5-minute bar, picks a
-   past bar from the same time of day (+-2 bars) at random and scales it to
-   current price. Checks stop before target on every bar (conservative call).
+   past bar from the same time of day (+-2 bars) at random and scales its
+   OHLC to current price. Checks stop before target on every bar and models
+   protective SL-limit gap slippage and non-fills when price gaps and stays
+   beyond the SL limit.
 3. **10,000 replays** give four odds: target first, stop first, neither
    (still open at `--until`, default 15:30 IST or 15:15 flat-by), and green.
    R is before Indian charges; `/trader-budget` computes net R:R after STT,
    brokerage, exchange, SEBI, stamp duty and GST.
-4. **The history.** Re-runs the same opening-range rule (with NSE tick
-   rounding) on every past full session in the 60-day data.
-5. **The verdict.** Compares target's share of resolved replays against
-   break-even `1 / (1 + R)`: within 5 points = coin flip / close to
-   break-even; 5-15 points = leans; 15+ points = strongly toward one side.
+4. **The history.** Re-runs the same opening-range rule (including NSE tick
+   rounding, entry window `no_entries_before`..`no_entries_after`, and any
+   `min_volume_x` filter) on every past full session in the 60-day data.
+5. **The verdict.** Compares target's conditional share of resolved replays
+   against break-even `1 / (1 + R)` while checking overall expectancy
+   (`avg_R`) across all replays so timeout-dominated or negative-expectancy
+   setups are never labeled with an opposite directional edge.
 
 ## Steps
 

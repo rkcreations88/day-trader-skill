@@ -151,6 +151,38 @@ class NseEntryRules(unittest.TestCase):
             self.assertIn("RELIANCE", txt_l)
             self.assertIn("triggered", txt_l.lower())
 
+    def test_incomplete_opening_range_never_marks_complete_or_triggers(self):
+        # Missing 09:20 bar (only 09:15 and 09:25 present) + 09:30 breakout bar -> no-data, not triggered
+        def mk_bar(hm, o, h, lo, c):
+            return {"t": entry.ts_of(ist("2026-12-11 " + hm)), "o": o, "h": h, "l": lo, "c": c, "v": 100000}
+
+        partial = {"symbol": "RELIANCE", "bars": [
+            mk_bar("09:15", 99.0, 100.0, 98.0, 99.5),
+            mk_bar("09:25", 99.5, 101.0, 98.5, 100.0),
+            mk_bar("09:30", 101.0, 103.0, 100.5, 102.5),
+        ]}
+        res = entry.evaluate(partial, ist("2026-12-11 10:00"))
+        self.assertEqual(res["status"], "no-data")
+        self.assertFalse(res["opening_range"]["complete"])
+        self.assertIn("09:20", res["reason"])
+
+        # Missing usable high/low in Yahoo quote JSON on an opening-range bar -> no-data
+        raw = json.dumps({"chart": {"result": [{
+            "meta": {"symbol": "RELIANCE.NS"},
+            "timestamp": [entry.ts_of(ist("2026-12-11 " + hm)) for hm in ("09:15", "09:20", "09:25", "09:30")],
+            "indicators": {"quote": [{
+                "open": [99.0, 99.5, 100.0, 101.0],
+                "high": [100.0, None, 101.0, 103.0],
+                "low": [98.0, None, 99.0, 100.5],
+                "close": [99.5, 105.0, 100.0, 102.5],
+                "volume": [100000, 100000, 100000, 150000],
+            }]},
+        }]}})
+        ch_null_hl = entry.parse_chart(raw, "RELIANCE")
+        res_hl = entry.evaluate(ch_null_hl, ist("2026-12-11 10:00"))
+        self.assertEqual(res_hl["status"], "no-data")
+        self.assertFalse(res_hl["opening_range"]["complete"])
+
     def test_skill_md_has_no_em_dash(self):
         with open(os.path.join(ROOT, "trader-entry", "SKILL.md"), encoding="utf-8") as fh:
             text = fh.read()

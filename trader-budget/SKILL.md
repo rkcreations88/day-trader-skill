@@ -63,7 +63,7 @@ loss at stop (gross loss + charges)**, and **net R:R after charges**.
 
 | limit | shares |
 | --- | --- |
-| max loss | `max_loss_per_trade_inr` / risk a share (entry minus stop) |
+| max loss | `max_loss_per_trade_inr` / worst SL-limit risk a share (`entry minus sl_limit`, conditional on the SL filling) |
 | position cap | budget x `max_position_pct` / entry |
 | max order | `max_order_inr` / entry |
 | cash | (budget minus cash buffer) / entry, capped by `trader/portfolio.json` cash |
