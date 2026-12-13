@@ -579,6 +579,29 @@ class SnapshotFeed(object):
             pp = _find_offline_file(os.path.join(bundle_dir, "pulse"), ["%s.json.gz" % fn, "%s.json" % fn])
             if pp:
                 self.pulse[psym] = parse_v8_bars(_read_json_maybe_gz(pp))
+                if self.pulse[psym]["granularity"] in STEP_SECONDS:
+                    self._index_intraday(self.pulse[psym]["granularity"], psym, self.pulse[psym])
+
+    def intraday_nifty_green(self, now_utc):
+        """Causal intraday check at now_utc: is ^NSEI trading above today's 09:15 open?
+        Returns (is_green_or_None, detail). Returns (None, ...) when intraday ^NSEI bars are unavailable."""
+        parsed = self.pulse.get("^NSEI")
+        if not parsed:
+            return None, "no ^NSEI pulse in bundle"
+        gran = parsed["granularity"]
+        if gran not in STEP_SECONDS:
+            return None, "^NSEI pulse is not intraday (%s)" % (gran or "unknown")
+        step = STEP_SECONDS[gran]
+        now_ts = ts_of(now_utc)
+        today = to_ist(now_utc).date()
+        day_all = (self._by_day.get((gran, "^NSEI")) or {}).get(today, ())
+        closed = [b for b in day_all if b["t"] + step <= now_ts]
+        if not closed:
+            return None, "no closed ^NSEI bar yet at %s" % fmt_ist(now_utc)
+        day_open = closed[0]["o"]
+        last_c = closed[-1]["c"]
+        pct = ((last_c / day_open) - 1.0) * 100.0 if day_open > 0 else 0.0
+        return (last_c > day_open), "Nifty %.2f vs open %.2f (%+.2f%%)" % (last_c, day_open, pct)
 
     def _index_intraday(self, interval, sym, parsed):
         by_d = {}
@@ -950,12 +973,15 @@ def run_replay(bundle_dir, run_dir, config_path=None, days=None, dates=None, int
                no_entries_after=None, max_trades_per_day=None, min_volume_x=None,
                min_stop_pct=None, min_net_rr=None, gate_timemachine=False,
                max_vix=None, min_nifty_pct=None, require_daily_hit=False,
-               max_trigger_age=0, quiet=False, input_fn=None, sleep_fn=None):
+               max_trigger_age=0, rank_by="turnover", require_nifty_green=False,
+               breakeven_at=None, quiet=False, input_fn=None, sleep_fn=None):
     """Execute the end-to-end 1-week historical replay and return the summary dict."""
     if interval not in STEP_SECONDS:
         raise ReplayError("--interval must be 5m or 1m")
     if mode not in ("auto", "interactive"):
         raise ReplayError("--mode must be auto or interactive")
+    if rank_by not in ("turnover", "pct-over", "alpha"):
+        raise ReplayError("--rank-by must be turnover, pct-over, or alpha")
     sleep_fn = sleep_fn or _sleep
 
     feed = SnapshotFeed(bundle_dir)
@@ -1063,7 +1089,7 @@ def run_replay(bundle_dir, run_dir, config_path=None, days=None, dates=None, int
         "risk_blocked": 0,
         "trades_entered": 0,
         "trades_exited": 0,
-        "exits_by_reason": {"target": 0, "stop": 0, "flat_by": 0, "eod_force": 0},
+        "exits_by_reason": {"target": 0, "stop": 0, "breakeven": 0, "flat_by": 0, "eod_force": 0},
         "filtered_out": {},
         "trades": [],
         "day_summaries": [],
@@ -1082,6 +1108,9 @@ def run_replay(bundle_dir, run_dir, config_path=None, days=None, dates=None, int
         "min_nifty_pct": min_nifty_pct,
         "require_daily_hit": bool(require_daily_hit),
         "max_trigger_age": int(max_trigger_age),
+        "rank_by": rank_by,
+        "require_nifty_green": bool(require_nifty_green),
+        "breakeven_at": breakeven_at,
     }
 
     def _bump_filter(key):
@@ -1280,10 +1309,10 @@ def run_replay(bundle_dir, run_dir, config_path=None, days=None, dates=None, int
                 exit_reason = None
                 exit_px = None
                 if ib_outcome in ("stop", "target"):
-                    exit_reason = ib_outcome
+                    exit_reason = "breakeven" if (ib_outcome == "stop" and active_trade.get("at_breakeven")) else ib_outcome
                     exit_px = ib_px
                 elif stop_id in ring_ids:
-                    exit_reason = "stop"
+                    exit_reason = "breakeven" if active_trade.get("at_breakeven") else "stop"
                     exit_px = bar["c"] if bar else active_trade["stop"]
                 elif tgt_id in ring_ids:
                     exit_reason = "target"
@@ -1318,12 +1347,30 @@ def run_replay(bundle_dir, run_dir, config_path=None, days=None, dates=None, int
                         metrics["exits_by_reason"][exit_reason] = metrics["exits_by_reason"].get(exit_reason, 0) + 1
                         metrics["trades"].append(closed)
                         active_trade = None
+                elif breakeven_at is not None and bar and not active_trade.get("at_breakeven"):
+                    # Strictly causal: only ratchet stop AFTER this bar closes without stopping out,
+                    # so the raised breakeven stop applies starting on the next bar.
+                    init_risk = max(0.01, active_trade["entry_price"] - active_trade["initial_stop"])
+                    if bar["h"] >= active_trade["entry_price"] + float(breakeven_at) * init_risk:
+                        active_trade["stop"] = active_trade["entry_price"]
+                        active_trade["at_breakeven"] = True
+                        auditor.log_event(tick_str, "stop_ratchet", skill="replay", symbol=sym,
+                                          summary="Raised stop to breakeven %.2f after reaching +%.2fR" % (
+                                              active_trade["entry_price"], float(breakeven_at)))
 
             # ---- B. Look for new ORB entry while flat & inside entry window
             if (active_trade is None and not day_pulse_blocked and day_trades_done < max_trades_day
                     and or_first_close <= tick_ist.time() <= no_after_t):
+                nifty_ok = True
+                if require_nifty_green:
+                    is_g, n_detail = feed.intraday_nifty_green(tick_utc)
+                    if is_g is False:
+                        nifty_ok = False
+                        _bump_filter("nifty_red")
+                        auditor.log_event(tick_str, "filtered_out", skill="trader-scanner",
+                                          summary="Intraday Nifty red: " + n_detail)
                 candidates = []
-                if interval == "5m":
+                if nifty_ok and interval == "5m":
                     rc_o, out_o, err_o, exc_o, cmd_o = call_skill("scanner", [
                         "orb", "--offline", snap["intraday_dir"], "--now", tick_str,
                         "--or-minutes", str(or_minutes), "--min-price", str(min_price),
@@ -1336,14 +1383,28 @@ def run_replay(bundle_dir, run_dir, config_path=None, days=None, dates=None, int
                     elif out_o.strip():
                         try:
                             odoc = json.loads(out_o)
-                            for h in odoc.get("hits") or []:
+                            hit_rows = [h for h in (odoc.get("hits") or [])
+                                        if normalize_symbol(h.get("symbol") or "") not in tried_today]
+                            if rank_by == "turnover":
+                                hit_rows.sort(key=lambda h: (
+                                    -(float(h.get("price") or 0.0) * float(h.get("volume") or 0.0)),
+                                    -float(h.get("pct_over") or 0.0),
+                                    normalize_symbol(h.get("symbol") or ""),
+                                ))
+                            elif rank_by == "pct-over":
+                                hit_rows.sort(key=lambda h: (
+                                    -float(h.get("pct_over") or 0.0),
+                                    -(float(h.get("price") or 0.0) * float(h.get("volume") or 0.0)),
+                                    normalize_symbol(h.get("symbol") or ""),
+                                ))
+                            for h in hit_rows:
                                 s = normalize_symbol(h.get("symbol") or "")
-                                if s and s not in tried_today:
+                                if s and s not in candidates:
                                     candidates.append(s)
                         except ValueError:
                             auditor.add_issue("HIGH", "pipeline", tick_str, "trader-scanner",
                                               "scan.py orb invalid JSON", out_o[:300], repro_cmd=cmd_o)
-                else:
+                elif nifty_ok:
                     # 1m interval: probe each symbol directly with entry.py check
                     candidates = [s for s in feed.symbols if s not in tried_today]
 
@@ -1734,6 +1795,8 @@ def _evaluate_and_enter_candidate(sym, tick_utc, tick_str, feed, snap, paths, cf
         "entry_price": entry_px,
         "qty": qty,
         "stop": stop_px,
+        "initial_stop": stop_px,
+        "at_breakeven": False,
         "target": target_px,
         "tm_verdict": tm_verdict,
     }
@@ -1815,7 +1878,7 @@ def _execute_paper_flatten(sym, trade, reason, exit_px, tick_str, paths, auditor
     pf_after = _read_json_safe(paths["portfolio"], {}) or {}
     exit_charges = round(float(pf_after.get("charges_paid", charges_before)) - charges_before, 2)
     gross_pnl = round((exit_px - trade["entry_price"]) * trade["qty"], 2)
-    risk_per_sh = max(0.01, trade["entry_price"] - trade["stop"])
+    risk_per_sh = max(0.01, trade["entry_price"] - trade.get("initial_stop", trade["stop"]))
     gross_r = round((exit_px - trade["entry_price"]) / risk_per_sh, 2)
 
     rec = dict(trade, exited_at=tick_str, exit_price=round(exit_px, 2), exit_reason=reason,
@@ -1946,6 +2009,9 @@ def cmd_run(a):
         min_nifty_pct=a.min_nifty_pct,
         require_daily_hit=a.require_daily_hit,
         max_trigger_age=a.max_trigger_age,
+        rank_by=a.rank_by,
+        require_nifty_green=a.require_nifty_green,
+        breakeven_at=a.breakeven_at,
         quiet=a.json or a.quiet,
     )
     if a.json:
@@ -2028,6 +2094,12 @@ def build_parser():
     p.add_argument("--require-daily-hit", action="store_true", help="only trade symbols that hit scan.py daily")
     p.add_argument("--max-trigger-age", type=int, default=0,
                    help="max minutes since ORB trigger bar closed (default 0 = fresh bar only)")
+    p.add_argument("--rank-by", choices=["turnover", "pct-over", "alpha"], default="turnover",
+                   help="rank simultaneous ORB hits (default turnover = price*volume, vs pct-over or alpha)")
+    p.add_argument("--require-nifty-green", action="store_true",
+                   help="only enter long ORBs when intraday ^NSEI is above today's 09:15 open")
+    p.add_argument("--breakeven-at", type=float,
+                   help="ratchet stop to entry price after a closed bar reaches +X R (e.g. 1.0)")
     p.add_argument("--quiet", action="store_true")
     p.add_argument("--json", action="store_true")
 

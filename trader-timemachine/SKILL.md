@@ -57,9 +57,66 @@ python3 "${CLAUDE_SKILL_DIR}/replay.py" report --run trader/sim/runs/<run-id>
 
 - **Pacing (`--speed`)**: `1` = true 1x wall-clock real-time, `60` = 60x accelerated (5s per 5m bar), `0` = instant batch for fast bug hunting.
 - **Modes (`--mode`)**: `auto` (unattended full-week paper-only audit) or `interactive` (pauses the simulated clock at each trigger/exit for manual `y`/`n`/`c`/`q` stepping).
-- **Strategy & quality filters**: fresh-bar trigger enforcement (`--max-trigger-age 0` default, never chases stale breakouts), `--no-entries-after HH:MM`, `--max-trades-per-day N`, `--stop or-low|atr:1.5`, `--target 1.5R|2R`, `--min-volume-x X`, `--min-stop-pct X`, `--min-net-rr X`, `--gate-timemachine`, `--max-vix X`, `--min-nifty-pct X`, and `--require-daily-hit`.
+- **Strategy & quality filters**: fresh-bar trigger enforcement (`--max-trigger-age 0` default, never chases stale breakouts), `--rank-by turnover|pct-over|alpha` (default `turnover` instead of alphabetical tie-breaking), `--require-nifty-green` (causal intraday `^NSEI` > `09:15` open gate), `--breakeven-at R` (causal stop ratchet to entry after `+R`), `--no-entries-after HH:MM`, `--max-trades-per-day N`, `--stop or-low|atr:1.5`, `--target 1.5R|2R`, `--min-volume-x X`, `--min-stop-pct X`, `--min-net-rr X`, `--gate-timemachine`, `--max-vix X`, `--min-nifty-pct X`, and `--require-daily-hit`.
 - **Outputs**: writes `summary.json`, `issues.json`, `events.jsonl`, and `report.md` into an isolated run folder (`trader/sim/runs/<run-id>/`), flagging pipeline errors, look-ahead leaks, intrabar stop breaches missed by close-only alerts, Indian charge drag on net R:R, MIS flat-by misses, and Yahoo bar gaps.
 - **Hard paper-only lock**: `replay.py` refuses any config with `"paper": false`, never touches live `trader/` state, and never calls live Kite MCP tools.
+
+## Sleeve A: NSE Index Noise Area + VWAP Momentum (`index_momentum.py`)
+
+Implements the peer-reviewed causal Noise Area + intraday VWAP momentum model
+(`SSRN 4824172` / `7323419`) for `NIFTYBEES`, `BANKBEES`, or multi-year Kite
+5m CSV exports with volatility-targeted sizing and exact 2026 Indian MIS &
+Futures charges:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/index_momentum.py" fetch --symbols NIFTYBEES,BANKBEES --out /tmp/trader-sim/index-60d
+python3 "${CLAUDE_SKILL_DIR}/index_momentum.py" sweep --data /tmp/trader-sim/index-60d/NIFTYBEES.json.gz --capital 1000000
+python3 "${CLAUDE_SKILL_DIR}/index_momentum.py" run --csv /path/to/nifty_5m_3yr.csv --symbol NIFTY --instrument futures --capital 1000000
+```
+
+## Sleeve B: NSE Stocks-in-Play 5-Minute ORB (`stocks_in_play.py`)
+
+Implements the peer-reviewed causal Stocks-in-Play 5m ORB portfolio model
+(`SSRN 4729284`) with 14-day opening-bar RVOL ranking, first-candle long/short
+direction, ATR stops, EOD `15:15` hold, multi-position sizing, and a Sleeve A+B
+portfolio combiner:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/stocks_in_play.py" fetch --universe /tmp/trader-sim/nifty500.txt --limit 80 --out /tmp/trader-sim/sip-60d
+python3 "${CLAUDE_SKILL_DIR}/stocks_in_play.py" sweep --dir /tmp/trader-sim/sip-60d --capital 1000000
+python3 "${CLAUDE_SKILL_DIR}/stocks_in_play.py" combine --a /tmp/trader-sim/sleeve_a.json --b /tmp/trader-sim/sleeve_b.json --capital 1000000
+```
+
+## Phase 3: Multi-Year Data Ingestion & Walk-Forward Validator (`validate.py`)
+
+Downloads or normalizes multi-year 5-minute NSE data (Zerodha Kite v3, free
+Upstox v3 back to Jan 2022, Kaggle/GitHub CSVs with automatic 1m-to-5m
+resampling, or incremental Yahoo archives) and runs strict In-Sample /
+Out-of-Sample + rolling walk-forward validation with hard Go-Live Promotion
+Gates (`PROMOTE` / `HOLD` / `REJECT`):
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/validate.py" import-csv --in /path/to/kaggle_1m.csv --out /tmp/nse/BANKNIFTY.csv.gz
+python3 "${CLAUDE_SKILL_DIR}/validate.py" download-upstox --instrument-key "NSE_EQ|INF204K01560" --from 2022-01-01 --to 2026-12-11 --out /tmp/nse/BANKBEES.csv.gz
+python3 "${CLAUDE_SKILL_DIR}/validate.py" download-kite --symbol BANKBEES --from 2023-01-01 --to 2026-12-11 --out /tmp/nse/BANKBEES.csv.gz
+python3 "${CLAUDE_SKILL_DIR}/validate.py" merge-yahoo --symbols BANKBEES,NIFTYBEES --out /tmp/nse-archive
+python3 "${CLAUDE_SKILL_DIR}/validate.py" walkforward --sleeve a --csv /tmp/nse/BANKBEES.csv.gz --instrument futures --capital 1000000
+python3 "${CLAUDE_SKILL_DIR}/validate.py" walkforward --sleeve combined --a-csv /tmp/nse/BANKBEES.csv.gz --b-dir /tmp/nse/stocks --capital 1000000
+```
+
+## Core Sleeve: 10-Year NSE Cross-Sectional Momentum (`momentum_core.py`)
+
+Risk-managed `CNC` equity delivery momentum (INR 0 Zerodha brokerage,
+volatility-adjusted Sharpe ranking, inverse-volatility weighting, hysteresis
+turnover control, and Nifty 50 200-DMA regime cash parking in LiquidBees)
+validated over 10 years of free split-adjusted Yahoo `.NS` daily bars:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" fetch --universe /tmp/trader-sim/nifty500.txt --limit 150 --out /tmp/trader-sim/mom10y
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" sweep --dir /tmp/trader-sim/mom10y --capital 1000000
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" run --dir /tmp/trader-sim/mom10y --capital 1000000
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" today --dir /tmp/trader-sim/mom10y --capital 1000000
+```
 
 ## What it reads and writes
 

@@ -551,6 +551,446 @@ class HistoricalReplaySimulator(unittest.TestCase):
             self.assertEqual(s3["metrics"]["trades_entered"], 0)
             self.assertEqual(s3["metrics"]["filtered_out"].get("pulse_vix"), 1)
 
+    def test_rank_by_turnover_nifty_green_gate_and_breakeven_ratchet(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw_dir = os.path.join(d, "raw")
+            bdir = os.path.join(d, "bundle")
+            expected_days = _make_replay_fixture_dir(raw_dir)
+
+            # Add ZOMATO (alphabetically AFTER RELIANCE) with 10x volume on Day 1 (Tue) and
+            # a Day 4 (Fri) path that hits +1.2R on slot 5 then reverses below entry on slot 6.
+            rel_doc = replay._read_json_maybe_gz(os.path.join(raw_dir, "5m", "RELIANCE.json.gz"))
+            zom_doc = json.loads(json.dumps(rel_doc))
+            zom_doc["chart"]["result"][0]["meta"]["symbol"] = "ZOMATO.NS"
+            q = zom_doc["chart"]["result"][0]["indicators"]["quote"][0]
+            q["volume"] = [500000 for _ in q["volume"]]  # 10x RELIANCE volume
+            # On Day 4 (last 75 bars), slot 5 reaches 1297 (+1.2R above 1285 with 1275 stop),
+            # slot 6 opens at 1292 and reverses through breakeven 1285 down to 1272
+            base_idx = len(q["close"]) - 75
+            q["open"][base_idx + 5] = 1286.0
+            q["high"][base_idx + 5] = 1297.0
+            q["low"][base_idx + 5] = 1285.0
+            q["close"][base_idx + 5] = 1295.0
+            q["open"][base_idx + 6] = 1292.0
+            q["high"][base_idx + 6] = 1293.0
+            q["low"][base_idx + 6] = 1271.0
+            q["close"][base_idx + 6] = 1272.0
+            replay._write_json(os.path.join(raw_dir, "5m", "ZOMATO.json.gz"), zom_doc, compress=True)
+
+            # Intraday 5m ^NSEI pulse: Tue green (+0.4%), Fri red (-0.5%)
+            nsei_stamps = list(rel_doc["chart"]["result"][0]["timestamp"])
+            nsei_o, nsei_h, nsei_l, nsei_c = [], [], [], []
+            for ts in nsei_stamps:
+                day_iso = replay.to_ist(replay.utc_of(ts)).date().isoformat()
+                if day_iso == expected_days[4]:  # Fri: red below 09:15 open
+                    nsei_o.append(24600.0); nsei_h.append(24610.0); nsei_l.append(24450.0); nsei_c.append(24480.0)
+                else:  # green above 09:15 open
+                    nsei_o.append(24500.0); nsei_h.append(24620.0); nsei_l.append(24490.0); nsei_c.append(24600.0)
+            nsei_5m = {
+                "chart": {
+                    "result": [{
+                        "meta": {"currency": "INR", "symbol": "^NSEI", "dataGranularity": "5m",
+                                 "regularMarketPrice": nsei_c[-1], "regularMarketTime": nsei_stamps[-1] + 300,
+                                 "previousClose": 24500.0},
+                        "timestamp": nsei_stamps,
+                        "indicators": {"quote": [{"open": nsei_o, "high": nsei_h, "low": nsei_l,
+                                                  "close": nsei_c, "volume": [0] * len(nsei_stamps)}]},
+                    }],
+                    "error": None,
+                }
+            }
+            replay._write_json(os.path.join(raw_dir, "pulse", "IDX_NSEI.json.gz"), nsei_5m, compress=True)
+            replay.build_bundle(["RELIANCE", "ZOMATO"], bdir, days=5, offline_dir=raw_dir,
+                                now_utc=replay.parse_now("2026-12-11 16:00"))
+
+            # 1. rank_by="turnover" picks ZOMATO over RELIANCE on Tue despite alphabetical order
+            r1 = os.path.join(d, "run_rank")
+            s1 = replay.run_replay(
+                bundle_dir=bdir, run_dir=r1, dates=[expected_days[1]], speed=0.0, mode="auto",
+                target_rule="2R", max_trades_per_day=1, rank_by="turnover",
+                require_nifty_green=True, skip_timemachine=True, quiet=True,
+            )
+            self.assertEqual(s1["metrics"]["trades_entered"], 1)
+            self.assertEqual(s1["metrics"]["trades"][0]["symbol"], "ZOMATO")
+
+            # 2. require_nifty_green blocks all entries on red Fri
+            r2 = os.path.join(d, "run_red")
+            s2 = replay.run_replay(
+                bundle_dir=bdir, run_dir=r2, dates=[expected_days[4]], speed=0.0, mode="auto",
+                target_rule="2R", require_nifty_green=True, skip_timemachine=True, quiet=True,
+            )
+            self.assertEqual(s2["metrics"]["trades_entered"], 0)
+            self.assertGreater(s2["metrics"]["filtered_out"].get("nifty_red", 0), 0)
+
+            # 3. breakeven_at=1.0 on Fri (without nifty gate): ZOMATO hits +1.2R on slot 5, ratchets stop to 1285,
+            #    then exits at breakeven (0R) on slot 6 instead of -1R stop!
+            r3 = os.path.join(d, "run_be")
+            s3 = replay.run_replay(
+                bundle_dir=bdir, run_dir=r3, dates=[expected_days[4]], speed=0.0, mode="auto",
+                target_rule="2R", max_trades_per_day=1, rank_by="turnover",
+                breakeven_at=1.0, skip_timemachine=True, quiet=True,
+            )
+            self.assertEqual(s3["metrics"]["trades_entered"], 1)
+            self.assertEqual(s3["metrics"]["exits_by_reason"]["breakeven"], 1)
+            self.assertEqual(s3["metrics"]["trades"][0]["exit_reason"], "breakeven")
+            self.assertGreaterEqual(s3["metrics"]["trades"][0]["gross_pnl_inr"], -1e-6)
+
+
+im = load("trader-timemachine", "index_momentum")
+
+
+class IndexMomentumSleeveA(unittest.TestCase):
+    def _make_sessions(self, n_prior=16):
+        """Build n_prior calm sessions (0.3% intraday move) + 1 strong UP trend day + 1 strong DOWN trend day."""
+        days = []
+        d = datetime.date(2026, 10, 1)
+        while len(days) < n_prior + 2:
+            if d.weekday() < 5:
+                days.append(d)
+            d += datetime.timedelta(days=1)
+        raw = []
+        for di, day in enumerate(days):
+            for slot in range(75):
+                ist = datetime.datetime.combine(day, datetime.time(9, 15)) + datetime.timedelta(minutes=5 * slot)
+                if di < n_prior:
+                    # Calm noise: +-0.25% drift
+                    px = 260.0 * (1.0 + 0.0025 * (slot / 74.0) * (1 if di % 2 == 0 else -1))
+                elif di == n_prior:
+                    # Strong UP trend day (+2.5% above open, breaks Noise Area cleanly)
+                    px = 260.0 * (1.0 + 0.025 * (slot / 74.0))
+                else:
+                    # Strong DOWN trend day (-2.5% below open, triggers SHORT cleanly)
+                    px = 266.0 * (1.0 - 0.025 * (slot / 74.0))
+                raw.append((ist, round(px, 2), round(px * 1.0005, 2), round(px * 0.9995, 2), round(px, 2), 100000))
+        return im._group_into_sessions(raw)
+
+    def test_causal_noise_area_long_short_and_charges(self):
+        sessions = self._make_sessions(16)
+        self.assertEqual(len(sessions), 18)
+        # Verify causal sigma excludes future sessions
+        sig14 = im.compute_causal_sigma(sessions[:14])
+        self.assertLess(sig14[30], 0.005)  # calm prior days only
+
+        res = im.run_backtest(
+            sessions, symbol="NIFTYBEES", capital=1000000.0, lookback=14, vm=1.0,
+            checkpoint_min=15, use_vwap=True, long_only=False, target_vol=0.02,
+            max_leverage=2.0, instrument="mis", slippage_bps=2.0, flat_by="15:15",
+        )
+        self.assertEqual(res["sessions_tested"], 4)
+        self.assertGreaterEqual(res["long_trades"], 1)
+        self.assertGreaterEqual(res["short_trades"], 1)
+        self.assertGreater(res["net_pnl_inr"], 0.0)
+        self.assertGreater(res["real_volume_vwap_days"], 0)
+
+        # Futures charges on INR 10L notional must be strictly cheaper than equity MIS
+        ch_mis = im.indian_round_trip_charges(250.0, 255.0, 4000, side="LONG", instrument="mis")
+        ch_fut = im.indian_round_trip_charges(250.0, 255.0, 4000, side="LONG", instrument="futures")
+        self.assertLess(ch_fut["total"], ch_mis["total"])
+        self.assertEqual(ch_mis["brokerage"], 40.0)
+        self.assertEqual(ch_fut["brokerage"], 40.0)
+
+    def test_csv_loader_and_cli_sweep(self):
+        sessions = self._make_sessions(16)
+        with tempfile.TemporaryDirectory() as d:
+            csv_p = os.path.join(d, "nifty_5m.csv")
+            with open(csv_p, "w", encoding="utf-8") as fh:
+                fh.write("timestamp,open,high,low,close,volume\n")
+                for s in sessions:
+                    for b in s["bars"]:
+                        fh.write("%s,%.2f,%.2f,%.2f,%.2f,%d\n" % (
+                            b["start"].strftime("%Y-%m-%d %H:%M:%S+05:30"),
+                            b["o"], b["h"], b["l"], b["c"], b["v"]))
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                rc = im.main(["sweep", "--csv", csv_p, "--symbol", "NIFTY", "--capital", "1000000"])
+            self.assertEqual(rc, 0, err.getvalue())
+            self.assertIn("Sleeve A Robustness Sweep", out.getvalue())
+            self.assertIn("FUT 3x", out.getvalue())
+
+
+sip = load("trader-timemachine", "stocks_in_play")
+
+
+class StocksInPlaySleeveB(unittest.TestCase):
+    def _make_universe(self, n_prior=15):
+        days = []
+        d = datetime.date(2026, 10, 1)
+        while len(days) < n_prior + 2:
+            if d.weekday() < 5:
+                days.append(d)
+            d += datetime.timedelta(days=1)
+
+        def build_stock(sym, mode):
+            raw = []
+            for di, day in enumerate(days):
+                for slot in range(75):
+                    ist = datetime.datetime.combine(day, datetime.time(9, 15)) + datetime.timedelta(minutes=5 * slot)
+                    if di < n_prior:
+                        # Volatile prior days (~2% daily TR) with normal bar0 vol = 20,000
+                        drift = 0.012 if slot > 35 else -0.012
+                        px = 500.0 * (1.0 + drift * (1 if di % 2 == 0 else -1))
+                        vol = 20000
+                    elif di == n_prior:
+                        if mode == "up_catalyst":
+                            # 4x RVOL green bar0, breaks high and trends +5% to EOD
+                            if slot == 0:
+                                raw.append((ist, 500.0, 505.0, 499.0, 504.0, 80000))
+                                continue
+                            px = 504.0 + 25.0 * (slot / 74.0)
+                            vol = 30000
+                        elif mode == "down_catalyst":
+                            # 3x RVOL red bar0, breaks low and trends -5% to EOD
+                            if slot == 0:
+                                raw.append((ist, 500.0, 501.0, 495.0, 496.0, 60000))
+                                continue
+                            px = 496.0 - 25.0 * (slot / 74.0)
+                            vol = 30000
+                        else:
+                            # Quiet stock: RVOL = 0.8x -> must be filtered out
+                            px = 500.0
+                            vol = 16000 if slot == 0 else 15000
+                    else:
+                        px = 500.0
+                        vol = 15000
+                    raw.append((ist, round(px, 2), round(px * 1.002, 2), round(px * 0.998, 2), round(px, 2), vol))
+            return {s["date"]: s for s in sip._group_sessions(raw)}
+
+        return {
+            "BULL": build_stock("BULL", "up_catalyst"),
+            "BEAR": build_stock("BEAR", "down_catalyst"),
+            "QUIET": build_stock("QUIET", "quiet"),
+        }
+
+    def test_causal_rvol_long_short_5m_orb_and_combine(self):
+        univ = self._make_universe(15)
+        res = sip.run_backtest(
+            univ, capital=1000000.0, lookback=14, min_price=100.0, min_adv=100000,
+            min_atr_pct=1.0, min_rvol=2.0, max_positions=5, risk_pct=0.005,
+            max_leverage=3.0, stop_mode="atr", stop_atr_frac=0.15, entry_mode="breakout",
+            slippage_bps=3.0,
+        )
+        # QUIET (RVOL 0.8x) skipped; BULL (LONG) & BEAR (SHORT) both triggered & won big
+        syms = sorted(t["symbol"] for t in res["trades"])
+        self.assertEqual(syms, ["BEAR", "BULL"])
+        self.assertEqual(res["long_trades"], 1)
+        self.assertEqual(res["short_trades"], 1)
+        self.assertGreater(res["long_net_inr"], 0.0)
+        self.assertGreater(res["short_net_inr"], 0.0)
+        self.assertGreater(res["best_trade_r"], 3.0)
+
+        # Test Sleeve A + Sleeve B portfolio combiner
+        fake_a = {
+            "initial_capital_inr": 1000000.0,
+            "days": [
+                {"date": res["days"][0]["date"], "net_pnl_inr": 10000.0},
+                {"date": res["days"][1]["date"], "net_pnl_inr": -4000.0},
+                {"date": res["days"][2]["date"], "net_pnl_inr": 6000.0},
+            ],
+        }
+        comb = sip.combine_sleeves(fake_a, res, weight_a=0.5, weight_b=0.5, capital=1000000.0)
+        self.assertEqual(comb["sessions_overlapping"], 3)
+        self.assertGreater(comb["net_pnl_inr"], 0.0)
+
+
+val = load("trader-timemachine", "validate")
+
+
+class Phase3WalkForwardAndData(unittest.TestCase):
+    def test_import_csv_resamples_1m_date_time_columns_to_5m(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "kaggle_1m.csv")
+            out_gz = os.path.join(d, "BANKNIFTY.csv.gz")
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write("Symbol,Date,Time,Open,High,Low,Close,Volume\n")
+                # 5 one-minute bars from 09:15 to 09:19 -> one 5m bar 09:15 (O=100, H=108, L=99, C=106, V=5000)
+                rows = [
+                    ("BANKNIFTY", "11-12-2026", "09:15:00", 100, 102, 99, 101, 1000),
+                    ("BANKNIFTY", "11-12-2026", "09:16:00", 101, 104, 100, 103, 1000),
+                    ("BANKNIFTY", "11-12-2026", "09:17:00", 103, 108, 102, 107, 1000),
+                    ("BANKNIFTY", "11-12-2026", "09:18:00", 107, 107, 104, 105, 1000),
+                    ("BANKNIFTY", "11-12-2026", "09:19:00", 105, 106, 104, 106, 1000),
+                    # Different symbol filtered out
+                    ("NIFTY", "11-12-2026", "09:15:00", 24000, 24010, 23990, 24005, 9999),
+                    # After-hours bar ignored
+                    ("BANKNIFTY", "11-12-2026", "15:35:00", 200, 205, 195, 200, 1000),
+                ]
+                for r in rows:
+                    fh.write("%s,%s,%s,%s,%s,%s,%s,%s\n" % r)
+            info = val.import_csv_source(src, out_gz, symbol_filter="BANKNIFTY")
+            self.assertTrue(info["resampled_from_sub5m"])
+            self.assertEqual(info["bars_5m"], 1)
+            self.assertEqual(info["sessions"], 1)
+            with gzip.open(out_gz, "rt", encoding="utf-8") as fh:
+                lines = fh.read().strip().splitlines()
+            self.assertEqual(len(lines), 2)
+            self.assertIn("2026-12-11 09:15:00+05:30,100.0000,108.0000,99.0000,106.0000,5000", lines[1])
+
+    def test_kite_and_upstox_chunked_downloaders_and_env_guard(self):
+        saved_open, saved_sleep = val._urlopen, val._sleep
+        saved_env = {k: os.environ.get(k) for k in ("KITE_API_KEY", "KITE_ACCESS_TOKEN", "UPSTOX_ACCESS_TOKEN")}
+        try:
+            for k in saved_env:
+                os.environ.pop(k, None)
+            with tempfile.TemporaryDirectory() as d:
+                with self.assertRaises(val.ValError):
+                    val.download_kite_5m("BANKBEES", "2026-01-01", "2026-02-01", os.path.join(d, "k.csv.gz"))
+                with self.assertRaises(val.ValError):
+                    val.download_upstox_5m("NSE_EQ|INF204K01560", "2026-01-01", "2026-02-01", os.path.join(d, "u.csv.gz"))
+
+                os.environ["KITE_API_KEY"] = "testkey"
+                os.environ["KITE_ACCESS_TOKEN"] = "testtok"
+                os.environ["UPSTOX_ACCESS_TOKEN"] = "upstoxtok"
+                urls = []
+
+                def fake_open(req, timeout=30):
+                    urls.append(req.full_url)
+                    if "/instruments/NSE" in req.full_url:
+                        body = "instrument_token,tradingsymbol\n12345,BANKBEES\n"
+                    elif "api.kite.trade" in req.full_url:
+                        body = json.dumps({"data": {"candles": [
+                            ["2026-01-05T09:15:00+0530", 520.0, 522.0, 519.0, 521.0, 10000]
+                        ]}})
+                    else:
+                        body = json.dumps({"data": {"candles": [
+                            ["2026-01-05T09:15:00+05:30", 520.0, 522.0, 519.0, 521.0, 10000, 0]
+                        ]}})
+                    return io.BytesIO(body.encode("utf-8"))
+
+                val._urlopen = fake_open
+                val._sleep = lambda _s: None
+                rk = val.download_kite_5m("BANKBEES", "2026-01-01", "2026-04-15", os.path.join(d, "k.csv.gz"))
+                self.assertEqual(rk["chunks"], 2)  # 105 days -> two 90-day chunks
+                self.assertEqual(rk["bars_5m"], 1)
+
+                ru = val.download_upstox_5m("NSE_EQ|INF204K01560", "2026-01-01", "2026-02-15", os.path.join(d, "u.csv.gz"))
+                self.assertEqual(ru["chunks"], 2)  # 46 days -> two 28-day chunks
+                self.assertEqual(ru["bars_5m"], 1)
+        finally:
+            val._urlopen, val._sleep = saved_open, saved_sleep
+            for k, v in saved_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_promotion_gates_and_walkforward_verdicts(self):
+        # 1. PROMOTE: all gates green
+        g_ok = val.evaluate_promotion_gates({
+            "sessions_tested": 120, "trades_count": 90, "sharpe": 1.85,
+            "profit_factor": 1.55, "max_drawdown_pct": 8.2,
+            "half1_net_inr": 45000.0, "half2_net_inr": 52000.0,
+        })
+        self.assertEqual(g_ok["verdict"], "PROMOTE")
+
+        # 2. HOLD: great performance, but sample size too small (<60 sessions)
+        g_hold = val.evaluate_promotion_gates({
+            "sessions_tested": 20, "trades_count": 18, "sharpe": 2.9,
+            "profit_factor": 1.8, "max_drawdown_pct": 3.0,
+            "half1_net_inr": 20000.0, "half2_net_inr": 25000.0,
+        })
+        self.assertEqual(g_hold["verdict"], "HOLD")
+
+        # 3. REJECT: negative H2 or low Sharpe
+        g_rej = val.evaluate_promotion_gates({
+            "sessions_tested": 150, "trades_count": 100, "sharpe": 0.4,
+            "profit_factor": 1.05, "max_drawdown_pct": 18.0,
+            "half1_net_inr": 30000.0, "half2_net_inr": -15000.0,
+        })
+        self.assertEqual(g_rej["verdict"], "REJECT")
+
+        # 4. End-to-end Sleeve A walkforward + merge-yahoo offline
+        with tempfile.TemporaryDirectory() as d:
+            # Copy RELIANCE fixture as BANKBEES.json.gz to exercise merge-yahoo & walkforward offline
+            with open(TM_FIX, "rb") as src, open(os.path.join(d, "BANKBEES.json.gz"), "wb") as dst:
+                dst.write(src.read())
+            arch = os.path.join(d, "archive")
+            rep = val.merge_yahoo_archive(["BANKBEES"], arch, offline_dir=d)
+            self.assertEqual(len(rep), 1)
+            self.assertGreaterEqual(rep[0]["sessions"], 20)
+            # Re-merging same data adds 0 duplicate bars
+            rep2 = val.merge_yahoo_archive(["BANKBEES"], arch, offline_dir=d)
+            self.assertEqual(rep2[0]["added"], 0)
+
+            out_wf = os.path.join(d, "wf")
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                val.main(["walkforward", "--sleeve", "a", "--csv", rep[0]["path"],
+                          "--capital", "1000000", "--folds", "3", "--out", out_wf])
+            self.assertIn("Phase 3 Walk-Forward Validation Report", out.getvalue())
+            self.assertTrue(os.path.isfile(os.path.join(out_wf, "walkforward.json")))
+            self.assertTrue(os.path.isfile(os.path.join(out_wf, "walkforward.md")))
+
+
+mc = load("trader-timemachine", "momentum_core")
+
+
+class MomentumCoreCnc(unittest.TestCase):
+    def _make_daily_universe(self, n_days=420):
+        """Build 420 trading days: bull phase (0..320) then sharp bear phase (320..420)."""
+        days = []
+        d = datetime.date(2024, 1, 1)
+        while len(days) < n_days:
+            if d.weekday() < 5:
+                days.append(d.isoformat())
+            d += datetime.timedelta(days=1)
+
+        bench = {}
+        stocks = {"LEADER": {}, "STEADY": {}, "LAGGARD": {}}
+        b_px = 20000.0
+        pxs = {"LEADER": 500.0, "STEADY": 400.0, "LAGGARD": 300.0}
+        for i, d_iso in enumerate(days):
+            in_bear = i >= 320
+            b_ret = -0.010 if in_bear else 0.0015
+            b_px = round(b_px * (1.0 + b_ret), 2)
+            bench[d_iso] = {"o": b_px, "c": b_px, "raw_c": b_px, "v": 0}
+            for sym, bull_r in (("LEADER", 0.0028), ("STEADY", 0.0015), ("LAGGARD", -0.001)):
+                r = (-0.012 if in_bear else bull_r) + (0.0005 if i % 2 == 0 else -0.0004)
+                op = pxs[sym]
+                cl = round(op * (1.0 + r), 2)
+                pxs[sym] = cl
+                stocks[sym][d_iso] = {"o": op, "c": cl, "raw_c": cl, "v": 500000}
+        return stocks, bench
+
+    def test_cnc_charges_adjclose_parsing_and_regime_cash_parking(self):
+        # 1. Exact 2026 Indian CNC charges: INR 0 brokerage, 0.1% STT both legs, 0.015% buy stamp, INR 15.34 sell DP
+        buy_ch = mc.indian_cnc_leg_charges("BUY", 100000.0)
+        sell_ch = mc.indian_cnc_leg_charges("SELL", 100000.0)
+        self.assertAlmostEqual(buy_ch, 118.74, places=1)   # 100 STT + 15 stamp + 3.07 txn + 0.10 SEBI + 0.57 GST
+        self.assertAlmostEqual(sell_ch, 119.08, places=1)  # 100 STT + 3.07 txn + 0.10 SEBI + 0.57 GST + 15.34 DP
+
+        # 2. Yahoo adjclose factor prevents fake split crashes
+        doc = {
+            "chart": {"result": [{
+                "meta": {"symbol": "RELIANCE.NS"},
+                "timestamp": [1704153600],
+                "indicators": {
+                    "quote": [{"open": [2000.0], "close": [2020.0], "volume": [1000000]}],
+                    "adjclose": [{"adjclose": [1010.0]}],
+                },
+            }]}
+        }
+        sym, ser = mc.parse_yahoo_daily(doc)
+        self.assertEqual(sym, "RELIANCE")
+        bar = list(ser.values())[0]
+        self.assertAlmostEqual(bar["o"], 1000.0, places=2)
+        self.assertAlmostEqual(bar["c"], 1010.0, places=2)
+
+        # 3. Regime filter (200-DMA -> LiquidBees cash) protects capital during bear crash
+        stocks, bench = self._make_daily_universe(420)
+        res_guard = mc.run_backtest(
+            stocks, bench, capital=1000000.0, top_n=2, keep_rank=2, rebalance_days=10,
+            lookback_long=60, lookback_short=30, skip_days=2, stock_sma=50,
+            regime_sma=80, bear_exposure=0.0, cash_yield_pct=6.0, min_adv_cr=1.0, slippage_bps=5.0,
+        )
+        res_unhedged = mc.run_backtest(
+            stocks, bench, capital=1000000.0, top_n=2, keep_rank=2, rebalance_days=10,
+            lookback_long=60, lookback_short=30, skip_days=2, stock_sma=0,
+            regime_sma=0, bear_exposure=1.0, cash_yield_pct=6.0, min_adv_cr=1.0, slippage_bps=5.0,
+        )
+        self.assertGreater(res_guard["bear_regime_days"], 10)
+        self.assertLess(res_guard["max_drawdown_pct"], res_unhedged["max_drawdown_pct"])
+        self.assertGreater(res_guard["final_equity_inr"], res_unhedged["final_equity_inr"])
+
 
 if __name__ == "__main__":
     unittest.main()
