@@ -1606,6 +1606,26 @@ def execute_rebalance_pipeline(workspace_dir, orders, prices, cfg, now_str,
     }
 
 
+def evaluate_regime_band(bench_c, idx, regime_sma=200, band_pct=0.0, prev_in_bear=False):
+    """Causal Nifty 200-DMA regime check with optional +-band_pct hysteresis (e.g. 1.0 = +-1%).
+    Returns (in_bear, bench_close, sma_val)."""
+    px = bench_c[idx] if (0 <= idx < len(bench_c)) else None
+    if not regime_sma or regime_sma <= 0 or px is None or idx < int(regime_sma):
+        return False, px, None
+    win = [bench_c[j] for j in range(idx - int(regime_sma) + 1, idx + 1) if bench_c[j] is not None]
+    if len(win) < int(regime_sma * 0.9):
+        return bool(prev_in_bear), px, None
+    sma = sum(win) / float(len(win))
+    bf = float(band_pct or 0.0) / 100.0
+    if bf > 0.0:
+        if not prev_in_bear and px < sma * (1.0 - bf):
+            return True, px, sma
+        if prev_in_bear and px > sma * (1.0 + bf):
+            return False, px, sma
+        return bool(prev_in_bear), px, sma
+    return (px < sma), px, sma
+
+
 def run_rebalance_simulation(stocks, bench, capital=1000000.0, mode="core150",
                              top_n=None, keep_rank=None, rebalance_days=21,
                              lookback_long=126, lookback_short=63, skip_days=5,
@@ -1614,6 +1634,7 @@ def run_rebalance_simulation(stocks, bench, capital=1000000.0, mode="core150",
                              target_vol=0.0, min_price=50.0, min_adv_cr=None,
                              max_ann_vol=None, slippage_bps=None, deadband_pct=1.5,
                              cash_buffer_pct=1.0, park_liquidbees=True,
+                             regime_check_days=0, regime_band_pct=0.0,
                              start_date=None, end_date=None):
     """Run a 9+ year whole-share CNC portfolio simulation through the REAL
     trader-budget -> trader-risk -> trader-broker (portfolio.json) rebalance pipeline."""
@@ -1666,12 +1687,15 @@ def run_rebalance_simulation(stocks, bench, capital=1000000.0, mode="core150",
     tot_risk_block = 0
     tot_fills = 0
     rebalance_count = 0
+    shield_triggers = 0
     bear_days = 0
     peak_eq = float(capital)
     max_dd = 0.0
     day_rows = []
     pending_targets = None
     days_since_reb = int(rebalance_days)
+    days_since_shield = 0
+    in_bear = False
 
     with tempfile.TemporaryDirectory() as tmpd:
         pf_path = os.path.join(tmpd, "portfolio.json")
@@ -1780,29 +1804,24 @@ def run_rebalance_simulation(stocks, bench, capital=1000000.0, mode="core150",
             if dd > max_dd:
                 max_dd = dd
 
-            in_bear = False
-            if regime_sma > 0 and bench_c[i] is not None and i >= regime_sma:
-                b_win = [bench_c[j] for j in range(i - regime_sma + 1, i + 1) if bench_c[j] is not None]
-                if len(b_win) >= int(regime_sma * 0.9) and bench_c[i] < (sum(b_win) / len(b_win)):
-                    in_bear = True
+            in_bear, _bpx, _bsma = evaluate_regime_band(
+                bench_c, i, regime_sma=regime_sma, band_pct=regime_band_pct, prev_in_bear=in_bear)
             if in_bear:
                 bear_days += 1
 
+            cur_eq_syms = [s for s in held_close if s != "LIQUIDBEES"]
             day_rows.append({
                 "date": d_iso,
                 "equity_inr": round(total_eq, 2),
                 "cash_inr": round(pf_doc["cash"] + lb_val, 2),
                 "equity_exposure_pct": round((eq_val / total_eq * 100.0) if total_eq > 0 else 0.0, 1),
-                "positions": sum(1 for s in held_close if s != "LIQUIDBEES"),
+                "positions": len(cur_eq_syms),
                 "drawdown_pct": round(dd, 2),
                 "bear_regime": in_bear,
                 "bench_c": bench_c[i],
             })
 
-            # Schedule next-day rebalance causally at close[i]
-            days_since_reb += 1
-            if days_since_reb >= int(rebalance_days) and i < e_idx:
-                days_since_reb = 0
+            def _build_bull_targets():
                 exposure = float(bear_exposure) if in_bear else 1.0
                 if target_vol > 0 and len(day_rows) >= 22:
                     p_rets = [day_rows[k]["equity_inr"] / day_rows[k - 1]["equity_inr"] - 1.0
@@ -1810,44 +1829,59 @@ def run_rebalance_simulation(stocks, bench, capital=1000000.0, mode="core150",
                     p_vol = statistics.stdev(p_rets) * math.sqrt(248.0) if len(p_rets) >= 2 else 0.0
                     if p_vol > float(target_vol):
                         exposure *= (float(target_vol) / p_vol)
-
                 if exposure <= 0.01:
-                    pending_targets = {}
+                    return {}
+                ranked = score_universe_at(
+                    i, mat, lookback_long=lookback_long, lookback_short=lookback_short,
+                    skip_days=skip_days, score_mode=score_mode, stock_sma=stock_sma,
+                    min_price=min_price, min_adv_cr=min_adv_cr, max_ann_vol=max_ann_vol,
+                )
+                rank_idx = {r["symbol"]: rk + 1 for rk, r in enumerate(ranked)}
+                by_sym = {r["symbol"]: r for r in ranked}
+                chosen = []
+                for sym in sorted(cur_eq_syms, key=lambda s: rank_idx.get(s, 99999)):
+                    if sym in rank_idx and rank_idx[sym] <= int(keep_rank) and len(chosen) < int(top_n):
+                        chosen.append(by_sym[sym])
+                chosen_set = {r["symbol"] for r in chosen}
+                for r in ranked:
+                    if len(chosen) >= int(top_n):
+                        break
+                    if r["symbol"] not in chosen_set:
+                        chosen.append(r)
+                        chosen_set.add(r["symbol"])
+                if not chosen:
+                    return {}
+                if weighting == "inv-vol":
+                    raw_w = [1.0 / max(10.0, r["ann_vol_pct"]) for r in chosen]
                 else:
-                    ranked = score_universe_at(
-                        i, mat, lookback_long=lookback_long, lookback_short=lookback_short,
-                        skip_days=skip_days, score_mode=score_mode, stock_sma=stock_sma,
-                        min_price=min_price, min_adv_cr=min_adv_cr, max_ann_vol=max_ann_vol,
-                    )
-                    rank_idx = {r["symbol"]: rk + 1 for rk, r in enumerate(ranked)}
-                    by_sym = {r["symbol"]: r for r in ranked}
-                    cur_eq_syms = [s for s in held_close if s != "LIQUIDBEES"]
-                    chosen = []
-                    for sym in sorted(cur_eq_syms, key=lambda s: rank_idx.get(s, 99999)):
-                        if sym in rank_idx and rank_idx[sym] <= int(keep_rank) and len(chosen) < int(top_n):
-                            chosen.append(by_sym[sym])
-                    chosen_set = {r["symbol"] for r in chosen}
-                    for r in ranked:
-                        if len(chosen) >= int(top_n):
-                            break
-                        if r["symbol"] not in chosen_set:
-                            chosen.append(r)
-                            chosen_set.add(r["symbol"])
-                    if not chosen:
+                    raw_w = [1.0 for _ in chosen]
+                sw = sum(raw_w)
+                return {r["symbol"]: min(0.12, exposure * (w / sw)) for r, w in zip(chosen, raw_w)}
+
+            # Schedule next-day rebalance or off-cycle weekly 200-DMA crash-shield switch causally at close[i]
+            days_since_reb += 1
+            days_since_shield += 1
+            if i < e_idx:
+                if days_since_reb >= int(rebalance_days):
+                    days_since_reb = 0
+                    days_since_shield = 0
+                    pending_targets = _build_bull_targets()
+                elif int(regime_check_days or 0) > 0 and days_since_shield >= int(regime_check_days):
+                    days_since_shield = 0
+                    if in_bear and len(cur_eq_syms) > 0 and float(bear_exposure) <= 0.01:
                         pending_targets = {}
-                    else:
-                        if weighting == "inv-vol":
-                            raw_w = [1.0 / max(10.0, r["ann_vol_pct"]) for r in chosen]
-                        else:
-                            raw_w = [1.0 for _ in chosen]
-                        sw = sum(raw_w)
-                        pending_targets = {r["symbol"]: min(0.12, exposure * (w / sw))
-                                           for r, w in zip(chosen, raw_w)}
+                        shield_triggers += 1
+                    elif (not in_bear) and len(cur_eq_syms) == 0:
+                        pending_targets = _build_bull_targets()
+                        days_since_reb = 0
+                        shield_triggers += 1
 
     summary = _summarize(len(stocks), capital, day_rows, max_dd, tot_charges, tot_slip,
                          tot_turnover, tot_fills, rebalance_count, bear_days, {
                              "mode": mode_key, "engine": "whole-share-pipeline",
                              "top_n": top_n, "keep_rank": keep_rank, "rebalance_days": rebalance_days,
+                             "regime_check_days": int(regime_check_days or 0),
+                             "regime_band_pct": float(regime_band_pct or 0.0),
                              "lookback_long": lookback_long, "lookback_short": lookback_short,
                              "skip_days": skip_days, "score_mode": score_mode, "weighting": weighting,
                              "stock_sma": stock_sma, "regime_sma": regime_sma,
@@ -1862,6 +1896,7 @@ def run_rebalance_simulation(stocks, bench, capital=1000000.0, mode="core150",
         "risk_pass": tot_risk_pass,
         "risk_block": tot_risk_block,
         "fills_executed": tot_fills,
+        "shield_triggers": shield_triggers,
         "whole_share_cnc": True,
     }
     return summary
@@ -1876,15 +1911,28 @@ def cmd_rebalance(a):
     max_vol = _pick(a.max_ann_vol, mcfg["max_ann_vol"])
     slip_bps = _pick(a.slippage_bps, mcfg["slippage_bps"])
     ws = a.workspace
+    hybrid = bool(getattr(a, "hybrid", False))
+    band_pct = float(a.regime_band_pct) if a.regime_band_pct is not None else (1.0 if hybrid else 0.0)
+    reb_days = int(getattr(a, "rebalance_days", 21) or 21)
 
     stocks, bench = load_daily_dir(data_dir)
     dates, bench_c, mat = _prepare_arrays(stocks, bench)
     idx = len(dates) - 1
-    in_bear = False
-    if a.regime_sma > 0 and bench_c[idx] is not None and idx >= a.regime_sma:
-        win = [bench_c[j] for j in range(idx - a.regime_sma + 1, idx + 1) if bench_c[j] is not None]
-        if win and bench_c[idx] < (sum(win) / len(win)):
-            in_bear = True
+
+    state_path = os.path.join(ws, "state", "rebalance_state.json")
+    reb_state = {}
+    if os.path.isfile(state_path):
+        try:
+            with open(state_path, encoding="utf-8") as fh:
+                reb_state = json.load(fh) or {}
+        except (OSError, ValueError):
+            reb_state = {}
+
+    prev_bear = (str(reb_state.get("regime") or "").upper() == "BEAR")
+    in_bear, nifty_px, nifty_sma = evaluate_regime_band(
+        bench_c, idx, regime_sma=a.regime_sma, band_pct=band_pct, prev_in_bear=prev_bear)
+    last_full_date = reb_state.get("last_full_rebalance_date")
+    sessions_since = (sum(1 for d in dates if d > last_full_date) if last_full_date else None)
 
     pf_path = os.path.join(ws, "portfolio.json")
     cfg_path = os.path.join(ws, "config.json")
@@ -1902,31 +1950,44 @@ def cmd_rebalance(a):
         pf_doc = {"exchange": "NSE", "currency": "INR", "cash": float(cfg["budget"]), "positions": [], "charges_paid": 0.0}
 
     held = [s for s in _extract_cnc_holdings(pf_doc, exchange="NSE") if s != "LIQUIDBEES"]
+
+    # Determine Hybrid C action: monthly rotation vs weekly +-band% 200-DMA crash-shield check
+    if not hybrid or sessions_since is None or sessions_since >= reb_days:
+        action_type = "MONTHLY_REBALANCE"
+    elif in_bear and len(held) > 0:
+        action_type = "SHIELD_EXIT"
+    elif (not in_bear) and len(held) == 0:
+        action_type = "SHIELD_REENTRY"
+    else:
+        action_type = "HOLD_NO_ACTION"
+
     ranked = score_universe_at(idx, mat, stock_sma=a.stock_sma, min_price=a.min_price,
                                min_adv_cr=min_adv, max_ann_vol=max_vol)
     rank_idx = {r["symbol"]: rk + 1 for rk, r in enumerate(ranked)}
     by_sym = {r["symbol"]: r for r in ranked}
 
     exposure = float(a.exposure) if a.exposure is not None else (float(a.bear_exposure) if in_bear else 1.0)
-    chosen = []
-    if exposure > 0.01:
-        for sym in sorted(held, key=lambda s: rank_idx.get(s, 99999)):
-            if sym in rank_idx and rank_idx[sym] <= int(keep_rank) and len(chosen) < int(top_n):
-                chosen.append(by_sym[sym])
-        chosen_set = {r["symbol"] for r in chosen}
-        for r in ranked:
-            if len(chosen) >= int(top_n):
-                break
-            if r["symbol"] not in chosen_set:
-                chosen.append(r)
-                chosen_set.add(r["symbol"])
-
-    if a.weighting == "equal":
-        raw_w = [1.0 for _ in chosen]
+    if action_type == "HOLD_NO_ACTION":
+        target_weights = {}
     else:
-        raw_w = [1.0 / max(10.0, r["ann_vol_pct"]) for r in chosen]
-    sw = sum(raw_w) or 1.0
-    target_weights = {r["symbol"]: min(0.12, exposure * (w / sw)) for r, w in zip(chosen, raw_w)}
+        chosen = []
+        if exposure > 0.01:
+            for sym in sorted(held, key=lambda s: rank_idx.get(s, 99999)):
+                if sym in rank_idx and rank_idx[sym] <= int(keep_rank) and len(chosen) < int(top_n):
+                    chosen.append(by_sym[sym])
+            chosen_set = {r["symbol"] for r in chosen}
+            for r in ranked:
+                if len(chosen) >= int(top_n):
+                    break
+                if r["symbol"] not in chosen_set:
+                    chosen.append(r)
+                    chosen_set.add(r["symbol"])
+        if a.weighting == "equal":
+            raw_w = [1.0 for _ in chosen]
+        else:
+            raw_w = [1.0 / max(10.0, r["ann_vol_pct"]) for r in chosen]
+        sw = sum(raw_w) or 1.0
+        target_weights = {r["symbol"]: min(0.12, exposure * (w / sw)) for r, w in zip(chosen, raw_w)}
 
     # Build latest raw NSE close price map for held + target stocks
     prices = {}
@@ -1942,12 +2003,24 @@ def cmd_rebalance(a):
             if px and px > 0:
                 prices[sym] = round(float(px), 2)
 
-    orders, meta = build_rebalance_orders(
-        pf_doc, target_weights, prices,
-        cash_buffer_pct=a.cash_buffer_pct, deadband_pct=a.deadband_pct,
-        park_liquidbees=not a.no_liquidbees, liquidbees_px=a.liquidbees_price,
-        order_type=a.order_type, exchange="NSE",
-    )
+    if action_type == "HOLD_NO_ACTION":
+        held_all = _extract_cnc_holdings(pf_doc, exchange="NSE")
+        eq_val = sum(sh * (a.liquidbees_price if s == "LIQUIDBEES" else prices.get(s, 0.0))
+                     for s, sh in held_all.items())
+        tot_eq = round(float(pf_doc.get("cash", 0.0)) + eq_val, 2)
+        orders = []
+        meta = {
+            "total_equity_inr": tot_eq, "cash_before_inr": round(float(pf_doc.get("cash", 0.0)), 2),
+            "projected_cash_after_inr": round(float(pf_doc.get("cash", 0.0)), 2), "sells": 0, "buys": 0,
+        }
+    else:
+        orders, meta = build_rebalance_orders(
+            pf_doc, target_weights, prices,
+            cash_buffer_pct=a.cash_buffer_pct, deadband_pct=a.deadband_pct,
+            park_liquidbees=not a.no_liquidbees, liquidbees_px=a.liquidbees_price,
+            order_type=a.order_type, exchange="NSE",
+        )
+
     now_str = a.now or ("%s 09:20" % dates[idx])
     res = execute_rebalance_pipeline(
         ws, orders, prices, cfg, now_str,
@@ -1956,26 +2029,51 @@ def cmd_rebalance(a):
     res["mode"] = mode_key
     res["as_of"] = dates[idx]
     res["regime"] = "BEAR" if in_bear else "BULL"
+    res["hybrid"] = hybrid
+    res["action_type"] = action_type
+    res["regime_band_pct"] = band_pct
+    res["nifty_close"] = round(nifty_px, 2) if nifty_px is not None else None
+    res["nifty_200dma"] = round(nifty_sma, 2) if nifty_sma is not None else None
+    res["sessions_since_last_full"] = sessions_since
+    res["sessions_until_next_full"] = (max(0, reb_days - sessions_since) if sessions_since is not None else 0)
     res["summary"] = meta
+
+    # Persist rebalance_state.json ONLY when actually executing paper fills (propose-only stays read-only!)
+    if a.execute_paper and action_type != "HOLD_NO_ACTION":
+        new_state = dict(reb_state)
+        new_state["regime"] = res["regime"]
+        new_state["last_checked_date"] = dates[idx]
+        if action_type in ("MONTHLY_REBALANCE", "SHIELD_REENTRY") and (len(res["executed"]) > 0 or len(orders) == 0):
+            new_state["last_full_rebalance_date"] = dates[idx]
+        _write_json_file(state_path, new_state)
 
     if a.json:
         print(json.dumps(res, indent=2))
     else:
-        print("=== CNC Core Rebalance [%s | %s] as of %s (Regime: %s | Mode: %s) ===" % (
-            mode_key.upper(), a.weighting, dates[idx], res["regime"], "PAPER" if res["paper"] else "LIVE"))
+        band_note = (" | Band +-%.1f%%" % band_pct) if band_pct > 0 else ""
+        print("=== CNC Core Rebalance [%s | %s | %s] as of %s (Regime: %s%s | Mode: %s) ===" % (
+            mode_key.upper(), a.weighting, action_type, dates[idx], res["regime"],
+            band_note, "PAPER" if res["paper"] else "LIVE"))
+        if nifty_px is not None and nifty_sma is not None:
+            print("Shield    : Nifty %.2f vs 200-DMA %.2f (exit < %.2f | re-enter > %.2f) | Next full rotation in %d sessions" % (
+                nifty_px, nifty_sma, nifty_sma * (1.0 - band_pct / 100.0),
+                nifty_sma * (1.0 + band_pct / 100.0), res["sessions_until_next_full"]))
         print("Workspace : %s | Equity: INR %s | Cash before: INR %s -> projected after: INR %s" % (
             ws, _fmt_inr(meta["total_equity_inr"], 0), _fmt_inr(meta["cash_before_inr"], 0),
             _fmt_inr(meta["projected_cash_after_inr"], 0)))
-        print("Risk Gate : %d proposed (%d SELL, %d BUY) -> %d PASS / %d BLOCK" % (
-            res["orders_proposed"], meta["sells"], meta["buys"], res["risk_pass"], res["risk_block"]))
-        for t in res["tickets"]:
-            print("  #%02d [%s] %s" % (t["index"], "READY" if t["ready"] else t["status"], t["plain"]))
-        if a.execute_paper:
-            print("Paper Run : %d filled, %d declined, %d blocked | Final cash: INR %s" % (
-                len(res["executed"]), len(res["declined"]), len(res["blocked"]),
-                _fmt_inr((res["portfolio"] or {}).get("cash", 0.0), 2)))
+        if action_type == "HOLD_NO_ACTION":
+            print("Action    : HOLD (off-week crash-shield check passed; 0 orders proposed).")
         else:
-            print("Propose-only mode: no orders filled. Re-run with --execute-paper to step through per-order 'yes' approvals.")
+            print("Risk Gate : %d proposed (%d SELL, %d BUY) -> %d PASS / %d BLOCK" % (
+                res["orders_proposed"], meta["sells"], meta["buys"], res["risk_pass"], res["risk_block"]))
+            for t in res["tickets"]:
+                print("  #%02d [%s] %s" % (t["index"], "READY" if t["ready"] else t["status"], t["plain"]))
+            if a.execute_paper:
+                print("Paper Run : %d filled, %d declined, %d blocked | Final cash: INR %s" % (
+                    len(res["executed"]), len(res["declined"]), len(res["blocked"]),
+                    _fmt_inr((res["portfolio"] or {}).get("cash", 0.0), 2)))
+            else:
+                print("Propose-only mode: no orders filled. Re-run with --execute-paper to step through per-order 'yes' approvals.")
     return 0 if res["risk_block"] == 0 else 1
 
 
@@ -1983,6 +2081,8 @@ def cmd_rebalance_sim(a):
     mode_key, mcfg = resolve_mode_defaults(a.mode)
     data_dir = a.dir or mcfg["default_dir"]
     stocks, bench = load_daily_dir(data_dir)
+    rcd = int(a.regime_check_days) if a.regime_check_days is not None else (5 if a.hybrid else 0)
+    rbp = float(a.regime_band_pct) if a.regime_band_pct is not None else (1.0 if a.hybrid else 0.0)
     res = run_rebalance_simulation(
         stocks, bench, capital=a.capital, mode=mode_key,
         top_n=a.top_n, keep_rank=a.keep_rank, rebalance_days=a.rebalance_days,
@@ -1992,7 +2092,8 @@ def cmd_rebalance_sim(a):
         target_vol=a.target_vol, min_price=a.min_price, min_adv_cr=a.min_adv_cr,
         max_ann_vol=a.max_ann_vol, slippage_bps=a.slippage_bps,
         deadband_pct=a.deadband_pct, cash_buffer_pct=a.cash_buffer_pct,
-        park_liquidbees=not a.no_liquidbees, start_date=a.start_date, end_date=a.end_date,
+        park_liquidbees=not a.no_liquidbees, regime_check_days=rcd, regime_band_pct=rbp,
+        start_date=a.start_date, end_date=a.end_date,
     )
     if a.out:
         _write_json_file(a.out, res)
@@ -2001,8 +2102,8 @@ def cmd_rebalance_sim(a):
     else:
         pa = res["pipeline_audit"]
         print(format_report_text(res))
-        print("Pipeline   : Whole-share CNC ledger | Proposed=%d | Risk PASS=%d | Risk BLOCK=%d | Filled=%d" % (
-            pa["orders_proposed"], pa["risk_pass"], pa["risk_block"], pa["fills_executed"]))
+        print("Pipeline   : Whole-share CNC ledger | Proposed=%d | Risk PASS=%d | Risk BLOCK=%d | Filled=%d | ShieldSwitches=%d" % (
+            pa["orders_proposed"], pa["risk_pass"], pa["risk_block"], pa["fills_executed"], pa.get("shield_triggers", 0)))
     return 0
 
 
@@ -2065,10 +2166,18 @@ def build_parser():
             p.add_argument("--end-date", help="YYYY-MM-DD")
             p.add_argument("--out", help="save JSON summary to path")
         if name in ("rebalance", "rebalance-sim"):
+            p.add_argument("--hybrid", action="store_true",
+                           help="enable Hybrid C: monthly 21d stock rotation + weekly +-1%% 200-DMA crash-shield check")
+            p.add_argument("--regime-band-pct", type=float, default=None,
+                           help="hysteresis band %% around Nifty 200-DMA (e.g. 1.0 = +-1%%; default 1.0 with --hybrid)")
             p.add_argument("--deadband-pct", type=float, default=1.5, help="skip trims/top-ups smaller than X%% of equity")
             p.add_argument("--cash-buffer-pct", type=float, default=1.0, help="keep X%% cash buffer for CNC statutory charges")
             p.add_argument("--no-liquidbees", action="store_true", help="keep idle cash unparked instead of LIQUIDBEES CNC orders")
+        if name == "rebalance-sim":
+            p.add_argument("--regime-check-days", type=int, default=None,
+                           help="off-cycle 200-DMA crash-shield check interval in sessions (default 5 with --hybrid)")
         if name == "rebalance":
+            p.add_argument("--rebalance-days", type=int, default=21, help="trading days between full monthly stock rotations")
             p.add_argument("--workspace", default=os.path.join(default_cache_root(), "paper-core"),
                            help="isolated workspace for config.json, portfolio.json, orders.json, state/ (default ~/.cache/day-trader-skill/paper-core)")
             p.add_argument("--order-type", choices=["LIMIT", "MARKET"], default="LIMIT")

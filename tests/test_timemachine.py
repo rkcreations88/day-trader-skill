@@ -1412,6 +1412,30 @@ class MomentumCoreCnc(unittest.TestCase):
         self.assertEqual(pa["orders_proposed"], pa["risk_pass"])
         self.assertGreater(sim["charges_inr"], 0.0)
 
+        # 5. Hybrid C: +-1% hysteresis band around 200-DMA + weekly off-cycle shield check
+        b_series = [100.0] * 100 + [99.5, 98.5, 100.5, 101.5]
+        # At 99.5 (-0.5%): stays BULL inside +-1% band
+        b1, _, _ = mc.evaluate_regime_band(b_series, 100, regime_sma=50, band_pct=1.0, prev_in_bear=False)
+        self.assertFalse(b1)
+        # At 98.5 (-1.5%): crosses below -1% band -> flips BEAR
+        b2, _, _ = mc.evaluate_regime_band(b_series, 101, regime_sma=50, band_pct=1.0, prev_in_bear=False)
+        self.assertTrue(b2)
+        # At 100.5 (+0.5%): stays BEAR inside +-1% band
+        b3, _, _ = mc.evaluate_regime_band(b_series, 102, regime_sma=50, band_pct=1.0, prev_in_bear=True)
+        self.assertTrue(b3)
+        # At 101.5 (+1.5%): crosses above +1% band -> flips back to BULL
+        b4, _, _ = mc.evaluate_regime_band(b_series, 103, regime_sma=50, band_pct=1.0, prev_in_bear=True)
+        self.assertFalse(b4)
+
+        sim_hyb = mc.run_rebalance_simulation(
+            stocks, bench, capital=1000000.0, mode="core150", top_n=2, keep_rank=2,
+            rebalance_days=21, lookback_long=60, lookback_short=30, skip_days=2,
+            stock_sma=50, regime_sma=80, bear_exposure=0.0, cash_yield_pct=6.0,
+            min_adv_cr=1.0, slippage_bps=5.0, regime_check_days=5, regime_band_pct=1.0,
+        )
+        self.assertEqual(sim_hyb["pipeline_audit"]["risk_block"], 0)
+        self.assertGreaterEqual(sim_hyb["pipeline_audit"]["shield_triggers"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

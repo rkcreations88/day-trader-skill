@@ -177,7 +177,7 @@ Validated on 150 liquid NSE stocks (50 Nifty 50 + 100 A-Z sampled Nifty 500) + `
 
 ### Separate Full Nifty 500 Mode (`--mode nifty500`, 496 stocks, 2017-2026)
 
-Kept strictly separate from `core150` (dedicated `/tmp/trader-sim/mom10y-500` cache, stricter `ADV >= 10 Cr` liquidity filter, `max_ann_vol <= 70%`, `15 bps`/leg mid/small-cap slippage, and conservative `-6%` survivorship haircut):
+Kept strictly separate from `core150` (dedicated persistent `~/.cache/day-trader-skill/mom10y-500` cache + committed `docs/universes/nifty500.txt`, stricter `ADV >= 10 Cr` liquidity filter, `max_ann_vol <= 70%`, `15 bps`/leg mid/small-cap slippage, and conservative `-6%` survivorship haircut):
 
 | Mode & Config (`6.0%` LiquidBees cash yield) | 9.1y CAGR (Adj) | Sharpe | Max DD | Calmar | 5y OOS (`2022-26`) CAGR | OOS Sharpe | OOS MaxDD | Turn |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -190,39 +190,66 @@ Kept strictly separate from `core150` (dedicated `/tmp/trader-sim/mom10y-500` ca
 
 - **Key `nifty500` insight**: Expanding from 150 to all 496 Nifty 500 stocks lifted 9.1y CAGR by `+5% - 6%` and reduced full-period MaxDD (`20.8% -> 17.9%` on `Top 20 | equal | VolTgt 15%`), flipping 9 out of 10 calendar years positive (2019 turned `+4.6%` to `+13.2%`; 2026 rose to `+6.5%` at `5.5%` DD vs `^NSEI` `-0.8%`). On 496 stocks, **equal weighting over Sharpe-ranked Top 20 + `VolTgt 15%`** outperformed `inv-vol` on both OOS Sharpe (`1.43` vs `1.29`) and turnover (`6.9x` vs `7.8x`), because Sharpe ranking + `70%` vol cap + portfolio `VolTgt 15%` already manage volatility without over-penalizing mid-cap leaders.
 
+### Whole-Share CNC Pipeline Cadence & Hybrid-C Audit (`rebalance-sim`, 2017-2026, INR 10L)
+
+Every variant below ran through the real whole-share `portfolio.json` ledger (`trader-budget/size.py` NSE ticks & CNC charges -> `trader-risk/check.py` -> `trader-broker/ticket.py::apply_fill`) with **`0` risk blocks** (`nifty500`, Top 20 `equal`, `VolTgt 15%`, `ADV >= 10 Cr`, `15 bps` slip, `LIQUIDBEES` 6%):
+
+| Cadence / Shield Variant | Final Equity | 9.1y CAGR (Adj `-6%`) | Sharpe | Full MaxDD | Calmar | 5y OOS CAGR (`22-26`) | OOS Sharpe | OOS MaxDD | Trades (Shields) | Total Cost |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Weekly (`5d`) full rotation | INR 59.7L | +21.64% (+15.64%) | 1.38 | 25.7% | 0.84 | +17.2% | 1.14 | 19.4% | 3,081 (0) | INR 9.39L |
+| Bi-Weekly (`10d`) full rotation | INR 64.4L | +22.66% (+16.66%) | 1.41 | 24.1% | 0.94 | +18.5% | 1.19 | 24.1% | 2,392 (0) | INR 7.88L |
+| **Monthly (`21d`) full rotation** | **INR 66.4L** | **+23.08% (+17.08%)** | **1.41** | **18.5%** | **1.24** | **+22.8%** | **1.42** | **15.2%** | **1,749 (0)** | **INR 5.86L** |
+| Hybrid A: Monthly + Weekly 200-DMA (no band) | INR 63.6L | +22.50% (+16.50%) | 1.42 | 32.1% | 0.70 | +21.9% | 1.40 | **14.4%** | 2,082 (32) | INR 7.40L |
+| Hybrid B: Monthly + Weekly 200-DMA (exit-only) | INR 49.1L | +19.07% (+13.07%) | 1.24 | 28.5% | 0.67 | +19.0% | 1.24 | 15.7% | 1,845 (12) | INR 5.10L |
+| **Hybrid C (`--hybrid`): Monthly `21d` + Weekly `+-1%` 200-DMA** | **INR 79.1L** | **+25.46% (+19.46%)** | **1.54** | 25.6% | 1.00 | **+25.9%** | **1.57** | **14.6%** | 2,026 (27) | INR 7.06L |
+
+| Year | `^NSEI` | Weekly (`5d`) | Bi-Weekly (`10d`) | Monthly (`21d`) | **Hybrid C (`--hybrid`)** |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2017 (Q4) | +5.4% | +8.4% | +8.6% | +5.5% | +5.5% |
+| 2018 | +3.1% | -10.8% | -12.4% | **-4.1%** | -13.8% |
+| 2019 | +12.0% | +1.6% | +8.0% | **+3.6%** | +1.8% |
+| 2020 (COVID) | +14.9% | **+48.7%** | +44.4% | +26.5% | **+46.0%** |
+| 2021 | +24.1% | +84.3% | +86.4% | +80.3% | **+86.8%** |
+| 2022 (OOS) | +4.3% | -2.6% | -7.7% | **+7.6%** | +1.1% |
+| 2023 (OOS) | +20.0% | +49.9% | +66.8% | **+72.3%** | +69.5% |
+| 2024 (OOS) | +8.8% | +26.4% | +17.3% | +22.9% | **+43.1%** |
+| 2025 (OOS) | +10.5% | +12.1% | +16.4% | **+15.8%** | +14.0% |
+| 2026 (OOS) | -0.8% | +7.0% | +10.8% | +5.3% | **+11.9%** |
+
+- **Cadence & Hybrid-C finding**: Full weekly (`5d`) and bi-weekly (`10d`) stock rotation both lost to monthly (`21d`) due to whipsaw and `+INR 2.0L - 3.5L` in extra STT/DP/slippage (same pattern on `core150`: weekly `+17.69%` vs monthly `+20.05%`). Naive weekly 200-DMA checks (Hybrid A/B) also degraded performance. Adding a **`+-1%` hysteresis band around the Nifty 200-DMA (Hybrid C)** eliminated boundary whipsaw and lifted 5-year OOS performance across every metric (`+25.9%` CAGR, `1.57` Sharpe, `14.6%` OOS MaxDD, `9/10` green years), with the known trade-off of higher 2018 choppy-market DD (`25.6%` vs `18.5%` pure monthly).
+
 ---
 
-## 5. Summary of Key Empirical & Engineering Findings
+## 5. Summary of Key Empirical, Engineering & Operational Decisions
 
 1. **Transaction-cost reality on NSE India**:
    - High-frequency cash MIS (`INR 70k` orders = `0.10%` round-trip) ate `85%` of Nifty 50 ORB gross profit.
    - Daily intraday Futures (~1,030 round-trips over 4 years) generated `+INR 11L - 14L` raw gross alpha, but `INR 12L - 15L` in STT + brokerage + slippage wiped out >100% of it.
-   - Monthly `CNC` Cross-Sectional Momentum (`INR 0` Zerodha brokerage) kept total 9.1-year charges + slippage to **`6.4%` of gross gains** (`INR 3.7L` total cost on `INR 58.1L` gross).
-2. **Real bugs surfaced & fixed by the simulator**:
+   - Monthly / Hybrid-C `CNC` Cross-Sectional Momentum (`INR 0` Zerodha brokerage) kept 9.1-year charges + slippage to **`6% - 10%` of gross gains**.
+2. **Real bugs surfaced & fixed**:
    - `trader-alerts/alerts.py`: dated `<sym>-plan-stop`/`<sym>-plan-target` alerts were silently suppressed on later days of the week; fixed by day-scoping dated rules + adding causal `--now` bar-slicing.
    - `trader-scanner/scan.py`: `scan_daily` and `build_pulse` could read future `meta` prices/volumes during historical `--now` replays; fixed causally.
-   - `trader-timemachine/replay.py`: stale ORB trigger chasing (30-240 min old breakouts), alphabetical tie-breaking on simultaneous 09:35 hits (fixed with `--rank-by turnover`), ATR `--offline` file path handoff, and stale state files on reused `--out` folders.
-   - Yahoo `.NS` data quirk: `slot 0` (`09:15-09:20`) reports `volume = 0` for NSE equities; `stocks_in_play.py` now handles both real `slot 0` feeds (5m ORB) and Yahoo `.NS` feeds (causal `slot 1` RVOL + 10m ORB).
-3. **Strategy lessons**:
-   - **200-DMA -> LiquidBees cash filter** halved equity MaxDD (`37.7% -> 21.1%`, COVID 2020 DD `7.7%`, OOS `VolTgt 15%` DD `14.4%`) without sacrificing CAGR.
-   - **Overnight Carry** consistently beat forced intraday square-off on Index Futures across every tested window (`2019-2026`).
-   - **Closed-bar confirmation + bidirectional Long/Short** were essential for Stocks-in-Play ORB (intrabar breakouts got wicked out; long-only lost money).
-   - **Survivorship-bias discipline** (`SSRN 7600719`): apply a conservative `-5%` CAGR haircut to any 10-year backtest built on today's index constituents (`+22.7%` raw -> `+17.7%` conservative).
+   - `trader-timemachine/replay.py`: stale ORB trigger chasing, alphabetical tie-breaking (`--rank-by turnover`), ATR `--offline` file path handoff, stale state on reused `--out` folders, and syncing persisted `<sym>-plan-stop` alert price on breakeven ratchets.
+   - Code-review hardening (`a99cf9c`): removed full-day volume look-ahead in `index_momentum.py`, fixed double compounding in `stocks_in_play.py::combine_sleeves` and causal fill-price sizing in `_simulate_stock_trade`, added file-level DMY/MDY inference and headerless-ticker + single-`time`-column parsing in `validate.py`, and guarded `lookback_short`/`skip_days` negative indexing in `momentum_core.py`.
+   - Yahoo `.NS` data quirk: `slot 0` (`09:15-09:20`) reports `volume = 0` for NSE equities; `stocks_in_play.py` handles both real `slot 0` feeds (5m ORB) and Yahoo `.NS` feeds (causal `slot 1` RVOL + 10m ORB).
+3. **Architecture & operational decisions (adopted)**:
+   - **Selected Core Strategy**: `nifty500` **Hybrid C** (`--mode nifty500 --weighting equal --hybrid`: Top 20 equal-weight, `keep_rank=35`, monthly `21d` stock rotation + weekly `+-1%` Nifty 200-DMA crash shield -> `LIQUIDBEES`, `ADV >= 10 Cr`, `max_vol <= 70%`, `15 bps` modeled slip, `-6%` survivorship haircut). `core150` remains a separate first-class mode (`--mode core150`).
+   - **Data & Index-Shift Hygiene**: Committed lightweight point-in-time universe snapshots (`docs/universes/nse150.txt`, `nifty500.txt`, `24 KB`) in git; stored the 10-year Yahoo `.json.gz` charts (`26 MB`) in a persistent reboot-safe local cache (`~/.cache/day-trader-skill/mom10y` & `mom10y-500`) to avoid git bloat; added incremental `fetch --update` with automatic full-`10y` refresh whenever overlapping `adjclose` diverges (`> 0.5%` split/bonus detection) and `--portfolio` held-symbol preservation across March/September NSE index constituent shifts.
+   - **Execution & Safety Gate**: Wired `momentum_core.py rebalance` end-to-end through `trader-budget/size.py` (NSE ticks & CNC charges) -> `trader-risk/check.py` (fresh fingerprints) -> `trader-broker/ticket.py` (hard `"paper": true` lock + per-order explicit `"yes"`, rejecting `"yes to all"`). Off-week state is tracked in `state/rebalance_state.json` (updated only on `--execute-paper`, never in propose-only mode).
+   - **Scheduled Notification Automation**: Created local automation `Weekly Hybrid-C NSE CNC Rebalance Alert` (Mondays 09:00 `Asia/Calcutta`, direct workspace) that runs `fetch --update` + propose-only `rebalance --hybrid` and sends a macOS `osascript` banner (`HOLD_NO_ACTION`, `MONTHLY_REBALANCE`, `SHIELD_EXIT`, or `SHIELD_REENTRY`). Strictly propose-only per SEBI 2026 no-scheduled-orders rules.
+4. **Offline Verification Suite**:
+   - All **64 offline unit tests** across `tests/test_timemachine.py`, `tests/test_budget.py`, `tests/test_risk.py`, and `tests/test_broker.py` pass, alongside `test_repo.py` Python 3.8 stdlib-only and zero-em-dash invariants.
 
 ---
 
 ## 6. Next Steps (Phase 4 - Execution & Rollout on INR 10,00,000)
 
 1. **Expand Core Universe to Full Nifty 500 (~500 stocks) as a Separate Mode (COMPLETED)**:
-   - Added `--mode core150|nifty500` + `--seed-dir` in `momentum_core.py`, fetched all `497/497` (`^NSEI` + 496 Nifty 500) 10-year daily charts into `/tmp/trader-sim/mom10y-500` (`0` failures), and benchmarked both modes side-by-side (`nifty500` `Top 20 | equal | VolTgt 15%` at 15 bps achieved `OOS Sharpe 1.43`, `MaxDD 17.9%` full / `15.2%` OOS, `9/10` green years).
-2. **Wire Monthly `CNC` Rebalance Execution into `trader-budget` -> `trader-risk` -> `trader-broker` (COMPLETED)**:
-   - Added `momentum_core.py rebalance` (diffs `portfolio.json`, emits tick-rounded whole-share `CNC` SELL/BUY + `LIQUIDBEES` orders, runs real `trader-risk/check.py` and `trader-broker/ticket.py` 3-gate paper flow with per-order explicit `yes` and hard `"paper": true` lock) and `momentum_core.py rebalance-sim` (9.1-year whole-share `CNC` ledger simulation).
-   - **9.1-Year Whole-Share Pipeline Audit (`2017-10-09 .. 2026-12-11`, 108 rebalances, INR 10L, `0` risk blocks across 4,448 real CNC orders)**:
-     - `core150` (`Top 15 | inv-vol | VolTgt 15% | 10bps`): `INR 10.0L -> INR 52.9L`, **CAGR `+20.05%`** (`+15.05%` adj), Sharpe `1.40`, MaxDD `21.0%` (`OOS 14.4%`), `1,229 PASS / 0 BLOCK`.
-     - `nifty500` (`Top 20 | equal | VolTgt 15% | 15bps`): `INR 10.0L -> INR 66.4L`, **CAGR `+23.08%`** (`+17.08%` adj), Sharpe `1.41`, MaxDD `18.5%` (`OOS 15.2%`), `1,749 PASS / 0 BLOCK`.
-     - `nifty500` (`Top 20 | equal | uncapped | 15bps`): `INR 10.0L -> INR 86.5L`, **CAGR `+26.70%`** (`+20.70%` adj), Sharpe `1.45`, MaxDD `20.9%` (`OOS 19.1%`), `1,470 PASS / 0 BLOCK`.
-3. **Run 4-Week Live Paper Tracking (Core 80% = INR 8L, Satellite 20% = INR 2L)**:
-   - Track Core `momentum_core.py` (`Top 15`, `inv-vol`, `200-DMA -> LiquidBees`, `VolTgt 15%`) monthly in paper mode alongside real NSE quotes to measure real fill slippage.
-   - Keep Satellite intraday/carry sleeves (`index_momentum.py`, `stocks_in_play.py`) in paper-only mode until multi-year real-volume data confirms all Phase 3 Go-Live gates (`PROMOTE`).
+   - Added `--mode core150|nifty500` + `--seed-dir`, committed `docs/universes/` snapshots, populated persistent `~/.cache/day-trader-skill/mom10y` (`151` charts) & `mom10y-500` (`497` charts, `0` failures), and added incremental `fetch --update` + `--portfolio` index-shift preservation.
+2. **Wire Monthly / Hybrid-C `CNC` Rebalance Execution into `trader-budget` -> `trader-risk` -> `trader-broker` (COMPLETED)**:
+   - Added `momentum_core.py rebalance` and `rebalance-sim` (including `--hybrid` monthly `21d` rotation + weekly `+-1%` 200-DMA crash shield), validated across 9.1 years with `0` `trader-risk` blocks, and configured the weekly Monday 09:00 IST propose-only macOS notification automation.
+3. **Run 4-Week Live Paper Tracking (Core 80% = INR 8L or 100% = INR 10L)**:
+   - Review each Monday 09:00 IST Hybrid-C notification and approve paper fills interactively (`--execute-paper`) against live NSE quotes to verify real slippage stays near the `15 bps` model.
+   - Keep Satellite intraday/carry sleeves (`index_momentum.py`, `stocks_in_play.py`) in paper-only mode until multi-year real-volume data clears all Phase 3 Go-Live gates (`PROMOTE`).
 4. **Staged Live Pilot**:
-   - Start live with 25% of Core (`INR 2L` in `CNC` delivery, INR 0 brokerage, human-approved via Kite), then scale gradually to full `INR 8L` Core once live slippage matches the 10 bps simulation model.
+   - Start live with 25% of Core (`INR 2L - 2.5L` in `CNC` delivery, INR 0 brokerage, human-approved via Kite), then scale gradually once live execution matches the paper ledger.

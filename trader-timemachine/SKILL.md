@@ -127,10 +127,10 @@ python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" sweep --mode nifty500 --capital 1
 python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" run --mode nifty500 --weighting equal --target-vol 0.15 --capital 1000000
 python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" today --mode nifty500 --weighting equal --portfolio trader/portfolio.json --capital 1000000
 
-# Monthly CNC rebalance through trader-budget -> trader-risk -> trader-broker (propose-only by default; --execute-paper requires per-order 'yes')
-python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" rebalance --mode nifty500 --weighting equal --capital 1000000
-python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" rebalance --mode nifty500 --weighting equal --capital 1000000 --execute-paper
-python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" rebalance-sim --mode nifty500 --weighting equal --target-vol 0.15 --capital 1000000
+# Monthly CNC rebalance or Hybrid C (--hybrid: monthly 21d rotation + weekly +-1% 200-DMA crash shield)
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" rebalance --mode nifty500 --weighting equal --hybrid --capital 1000000
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" rebalance --mode nifty500 --weighting equal --hybrid --capital 1000000 --execute-paper
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" rebalance-sim --mode nifty500 --weighting equal --target-vol 0.15 --hybrid --capital 1000000
 ```
 
 ## What it reads and writes
