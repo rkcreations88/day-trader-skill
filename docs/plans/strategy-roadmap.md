@@ -175,6 +175,21 @@ Validated on 150 liquid NSE stocks (50 Nifty 50 + 100 A-Z sampled Nifty 500) + `
 | 2025 (OOS) | +11.8% | +6,78,332 | 3.6% | +10.5% | 73 |
 | 2026 (OOS) | +0.3% | +21,230 | 11.8% | -0.8% | 170 |
 
+### Separate Full Nifty 500 Mode (`--mode nifty500`, 496 stocks, 2017-2026)
+
+Kept strictly separate from `core150` (dedicated `/tmp/trader-sim/mom10y-500` cache, stricter `ADV >= 10 Cr` liquidity filter, `max_ann_vol <= 70%`, `15 bps`/leg mid/small-cap slippage, and conservative `-6%` survivorship haircut):
+
+| Mode & Config (`6.0%` LiquidBees cash yield) | 9.1y CAGR (Adj) | Sharpe | Max DD | Calmar | 5y OOS (`2022-26`) CAGR | OOS Sharpe | OOS MaxDD | Turn |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `core150` (150 stk, 10bps) Top 15 \| `inv-vol` \| `VolTgt 15%` | +20.2% (+15.2%) | 1.41 | 20.8% | 0.97 | +19.4% | 1.39 | **14.4%** | 6.4x |
+| `nifty500` (496 stk, **10bps** apples-to-apples) Top 15 \| `inv-vol` | +28.4% (+22.4%) | **1.54** | 18.5% | **1.53** | +25.4% | 1.40 | 16.8% | 8.1x |
+| `nifty500` (496 stk, **10bps**) Top 15 \| `inv-vol` \| `VolTgt 15%` | +24.6% (+18.6%) | 1.52 | 18.2% | 1.35 | +22.4% | **1.43** | 14.9% | 7.8x |
+| **`nifty500` (496 stk, 15bps, ADV>=10Cr) Top 20 \| `equal` \| `VolTgt 15%`** | **+23.5% (+17.5%)** | **1.43** | **17.9%** | **1.31** | **+23.1%** | **1.43** | **15.2%** | **6.9x** |
+| `nifty500` (496 stk, 15bps, ADV>=10Cr) Top 20 \| `equal` (uncapped) | +27.4% (+21.4%) | 1.46 | 20.3% | 1.35 | +25.6% | 1.38 | 19.7% | 6.9x |
+| `nifty500` (496 stk, 15bps, ADV>=10Cr) Top 15 \| `inv-vol` \| `VolTgt 15%` | +23.1% (+17.1%) | 1.43 | 19.4% | 1.19 | +20.6% | 1.32 | 15.2% | 7.8x |
+
+- **Key `nifty500` insight**: Expanding from 150 to all 496 Nifty 500 stocks lifted 9.1y CAGR by `+5% - 6%` and reduced full-period MaxDD (`20.8% -> 17.9%` on `Top 20 | equal | VolTgt 15%`), flipping 9 out of 10 calendar years positive (2019 turned `+4.6%` to `+13.2%`; 2026 rose to `+6.5%` at `5.5%` DD vs `^NSEI` `-0.8%`). On 496 stocks, **equal weighting over Sharpe-ranked Top 20 + `VolTgt 15%`** outperformed `inv-vol` on both OOS Sharpe (`1.43` vs `1.29`) and turnover (`6.9x` vs `7.8x`), because Sharpe ranking + `70%` vol cap + portfolio `VolTgt 15%` already manage volatility without over-penalizing mid-cap leaders.
+
 ---
 
 ## 5. Summary of Key Empirical & Engineering Findings
@@ -198,8 +213,8 @@ Validated on 150 liquid NSE stocks (50 Nifty 50 + 100 A-Z sampled Nifty 500) + `
 
 ## 6. Next Steps (Phase 4 - Execution & Rollout on INR 10,00,000)
 
-1. **Expand Core Universe to Full Nifty 500 (~500 stocks)**:
-   - Fetch all ~496 Nifty 500 10-year daily charts (`momentum_core.py fetch --universe /tmp/trader-sim/nifty500.txt --limit 500 --range 10y --resume`) and verify whether a broader universe improves OOS Sharpe and Calmar further.
+1. **Expand Core Universe to Full Nifty 500 (~500 stocks) as a Separate Mode (COMPLETED)**:
+   - Added `--mode core150|nifty500` + `--seed-dir` in `momentum_core.py`, fetched all `497/497` (`^NSEI` + 496 Nifty 500) 10-year daily charts into `/tmp/trader-sim/mom10y-500` (`0` failures), and benchmarked both modes side-by-side (`nifty500` `Top 20 | equal | VolTgt 15%` at 15 bps achieved `OOS Sharpe 1.43`, `MaxDD 17.9%` full / `15.2%` OOS, `9/10` green years).
 2. **Wire Monthly `CNC` Rebalance Execution into `trader-budget` -> `trader-risk` -> `trader-broker`**:
    - Add a `rebalance` helper that diffs `momentum_core.py today` against `trader/portfolio.json`, generates exact whole-share `CNC` SELL/BUY tickets (plus `LIQUIDBEES` cash parking), runs `trader-risk`, and records fills in `"paper": true` mode with explicit human approval (`yes`).
 3. **Run 4-Week Live Paper Tracking (Core 80% = INR 8L, Satellite 20% = INR 2L)**:

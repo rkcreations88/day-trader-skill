@@ -107,15 +107,25 @@ python3 "${CLAUDE_SKILL_DIR}/validate.py" walkforward --sleeve combined --a-csv 
 ## Core Sleeve: 10-Year NSE Cross-Sectional Momentum (`momentum_core.py`)
 
 Risk-managed `CNC` equity delivery momentum (INR 0 Zerodha brokerage,
-volatility-adjusted Sharpe ranking, inverse-volatility weighting, hysteresis
-turnover control, and Nifty 50 200-DMA regime cash parking in LiquidBees)
-validated over 10 years of free split-adjusted Yahoo `.NS` daily bars:
+volatility-adjusted Sharpe ranking, inverse-volatility or equal weighting,
+hysteresis turnover control, and Nifty 50 200-DMA regime cash parking in
+LiquidBees) validated over 10 years of free split-adjusted Yahoo `.NS` daily
+bars across two distinct universe modes:
+
+- **`--mode core150` (default)**: 150 large/upper-mid NSE stocks (`top=15`, `keep=25`, `ADV >= 5 Cr`, `10 bps` slip, `-5%` survivorship haircut, default dir `trader/sim/mom10y`).
+- **`--mode nifty500`**: full ~500-stock Nifty 500 universe in a separate directory (`top=20`, `keep=35`, `ADV >= 10 Cr`, `max_vol <= 70%`, `15 bps` slip, `-6%` survivorship haircut, default dir `trader/sim/mom10y-500`).
 
 ```bash
-python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" fetch --universe /tmp/trader-sim/nifty500.txt --limit 150 --out /tmp/trader-sim/mom10y
-python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" sweep --dir /tmp/trader-sim/mom10y --capital 1000000
-python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" run --dir /tmp/trader-sim/mom10y --capital 1000000
-python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" today --dir /tmp/trader-sim/mom10y --capital 1000000
+# Core-150 mode
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" fetch --mode core150 --universe /tmp/trader-sim/nse150_universe.txt --out /tmp/trader-sim/mom10y
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" sweep --mode core150 --dir /tmp/trader-sim/mom10y --capital 1000000
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" today --mode core150 --dir /tmp/trader-sim/mom10y --capital 1000000
+
+# Full Nifty 500 mode (reuses cached charts via --seed-dir without touching Core-150)
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" fetch --mode nifty500 --universe /tmp/trader-sim/nifty500.txt --seed-dir /tmp/trader-sim/mom10y --out /tmp/trader-sim/mom10y-500 --resume
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" sweep --mode nifty500 --dir /tmp/trader-sim/mom10y-500 --capital 1000000
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" run --mode nifty500 --dir /tmp/trader-sim/mom10y-500 --weighting equal --target-vol 0.15 --capital 1000000
+python3 "${CLAUDE_SKILL_DIR}/momentum_core.py" today --mode nifty500 --dir /tmp/trader-sim/mom10y-500 --capital 1000000
 ```
 
 ## What it reads and writes

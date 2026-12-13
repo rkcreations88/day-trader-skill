@@ -1180,6 +1180,77 @@ class MomentumCoreCnc(unittest.TestCase):
         with self.assertRaises(mc.MomError):
             mc.run_backtest(stocks, bench, lookback_long=60, lookback_short=30, skip_days=-1)
 
+    def test_nifty500_mode_defaults_and_seed_dir_fetch(self):
+        # Mode preset separation: core150 vs nifty500
+        k150, d150 = mc.resolve_mode_defaults("core150")
+        k500, d500 = mc.resolve_mode_defaults("nifty500")
+        self.assertEqual(k150, "core150")
+        self.assertEqual(k500, "nifty500")
+        self.assertEqual(d150["limit"], 150)
+        self.assertEqual(d500["limit"], 0)
+        self.assertNotEqual(d150["default_dir"], d500["default_dir"])
+        self.assertGreater(d500["min_adv_cr"], d150["min_adv_cr"])
+        self.assertGreater(d500["slippage_bps"], d150["slippage_bps"])
+        self.assertEqual(d500["survivorship_haircut_pct"], 6.0)
+
+        # Backtest records mode and applies mode survivorship haircut
+        stocks, bench = self._make_daily_universe(420)
+        res500 = mc.run_backtest(
+            stocks, bench, capital=1000000.0, top_n=2, keep_rank=2, rebalance_days=10,
+            lookback_long=60, lookback_short=30, skip_days=2, stock_sma=50,
+            regime_sma=80, bear_exposure=0.0, cash_yield_pct=6.0, min_adv_cr=1.0,
+            slippage_bps=15.0, mode="nifty500",
+        )
+        self.assertEqual(res500["mode"], "nifty500")
+        self.assertAlmostEqual(res500["survivorship_adjusted_cagr_pct"], res500["cagr_pct"] - 6.0, places=2)
+        self.assertIn("[NIFTY500]", mc.format_report_text(res500))
+
+        # fetch --mode nifty500 --seed-dir copies cached files without network calls and fetches only missing symbols
+        saved_open, saved_sleep = mc._urlopen, mc._sleep
+        fetched_urls = []
+        try:
+            def fake_open(req, timeout=25):
+                fetched_urls.append(req.full_url)
+                body = json.dumps({"chart": {"result": [{
+                    "meta": {"symbol": "NEWCO.NS"},
+                    "timestamp": [1704153600],
+                    "indicators": {
+                        "quote": [{"open": [100.0], "close": [101.0], "volume": [10000]}],
+                        "adjclose": [{"adjclose": [101.0]}],
+                    },
+                }]}})
+                return io.BytesIO(body.encode("utf-8"))
+
+            mc._urlopen = fake_open
+            mc._sleep = lambda _s: None
+            with tempfile.TemporaryDirectory() as d:
+                seed_d = os.path.join(d, "seed150")
+                out_d = os.path.join(d, "out500")
+                os.makedirs(seed_d)
+                for fn in ("IDX_NSEI.json.gz", "RELIANCE.json.gz"):
+                    with gzip.open(os.path.join(seed_d, fn), "wt", encoding="utf-8") as fh:
+                        json.dump({"chart": {"result": []}}, fh)
+                univ_f = os.path.join(d, "u500.txt")
+                with open(univ_f, "w", encoding="utf-8") as fh:
+                    fh.write("RELIANCE|Reliance\nNEWCO|NewCo\n")
+                out, err = io.StringIO(), io.StringIO()
+                with redirect_stdout(out), redirect_stderr(err):
+                    rc = mc.main([
+                        "fetch", "--mode", "nifty500", "--universe", univ_f,
+                        "--seed-dir", seed_d, "--out", out_d, "--pause", "0", "--json",
+                    ])
+                self.assertEqual(rc, 0, err.getvalue())
+                rep = json.loads(out.getvalue())
+                self.assertEqual(rep["mode"], "nifty500")
+                self.assertEqual(rep["seeded"], 2)
+                self.assertEqual(rep["fetched"], 1)
+                self.assertEqual(len(fetched_urls), 1)
+                self.assertIn("NEWCO.NS", fetched_urls[0])
+                self.assertTrue(os.path.isfile(os.path.join(out_d, "RELIANCE.json.gz")))
+                self.assertTrue(os.path.isfile(os.path.join(out_d, "NEWCO.json.gz")))
+        finally:
+            mc._urlopen, mc._sleep = saved_open, saved_sleep
+
 
 if __name__ == "__main__":
     unittest.main()

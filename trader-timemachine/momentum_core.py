@@ -38,6 +38,7 @@ import json
 import math
 import os
 import re
+import shutil
 import statistics
 import sys
 import time
@@ -59,6 +60,39 @@ NSE_TXN_RATE = 0.0000307    # 0.00307% on buy & sell
 SEBI_RATE = 0.000001        # INR 10 / crore
 GST_RATE = 0.18             # 18% on brokerage + exchange txn + SEBI
 DP_CHARGE_INR = 15.34       # flat CDSL + Zerodha + GST per scrip on sell day
+
+# Distinct universe modes so Core-150 and Full Nifty 500 stay cleanly separated
+MODES = {
+    "core150": {
+        "label": "Core-150 (150 large/upper-mid NSE stocks)",
+        "default_dir": os.path.join("trader", "sim", "mom10y"),
+        "limit": 150,
+        "top_n": 15,
+        "keep_rank": 25,
+        "min_adv_cr": 5.0,
+        "max_ann_vol": 0.75,
+        "slippage_bps": 10.0,
+        "survivorship_haircut_pct": 5.0,
+    },
+    "nifty500": {
+        "label": "Full Nifty 500 (~500 NSE stocks, mid/small-cap liquidity guard)",
+        "default_dir": os.path.join("trader", "sim", "mom10y-500"),
+        "limit": 0,  # 0 = fetch all symbols in universe file
+        "top_n": 20,
+        "keep_rank": 35,
+        "min_adv_cr": 10.0,
+        "max_ann_vol": 0.70,
+        "slippage_bps": 15.0,
+        "survivorship_haircut_pct": 6.0,
+    },
+}
+
+
+def resolve_mode_defaults(mode):
+    key = str(mode or "core150").strip().lower()
+    if key not in MODES:
+        raise MomError("unknown --mode %r (choose: %s)" % (mode, ", ".join(sorted(MODES.keys()))))
+    return key, dict(MODES[key])
 
 
 class MomError(Exception):
@@ -353,9 +387,13 @@ def run_backtest(stocks, bench, capital=1000000.0, top_n=15, keep_rank=25,
                  score_mode="sharpe", weighting="inv-vol", stock_sma=100,
                  regime_sma=200, bear_exposure=0.0, cash_yield_pct=6.0,
                  target_vol=0.0, min_price=50.0, min_adv_cr=5.0, max_ann_vol=0.75,
-                 slippage_bps=10.0, start_date=None, end_date=None):
+                 slippage_bps=10.0, start_date=None, end_date=None,
+                 mode="core150", survivorship_haircut_pct=None):
     """Run strictly causal multi-year CNC cross-sectional momentum portfolio backtest.
     Signals computed at close[t]; rebalance orders execute at open[t+1] (zero look-ahead)."""
+    mode_key, mode_cfg = resolve_mode_defaults(mode)
+    if survivorship_haircut_pct is None:
+        survivorship_haircut_pct = mode_cfg["survivorship_haircut_pct"]
     if int(lookback_long) <= 0 or int(lookback_short) <= 0 or int(skip_days) < 0:
         raise MomError("lookback_long/lookback_short must be > 0 and skip_days >= 0")
     dates, bench_c, mat = _prepare_arrays(stocks, bench)
@@ -565,12 +603,15 @@ def run_backtest(stocks, bench, capital=1000000.0, top_n=15, keep_rank=25,
 
     return _summarize(len(stocks), capital, day_rows, max_dd, tot_charges, tot_slip,
                       tot_turnover, tot_trades, rebalance_count, bear_days, {
+                          "mode": mode_key,
                           "top_n": top_n, "keep_rank": keep_rank, "rebalance_days": rebalance_days,
                           "lookback_long": lookback_long, "lookback_short": lookback_short,
                           "skip_days": skip_days, "score_mode": score_mode, "weighting": weighting,
                           "stock_sma": stock_sma, "regime_sma": regime_sma,
                           "bear_exposure": bear_exposure, "cash_yield_pct": cash_yield_pct,
-                          "target_vol": target_vol, "slippage_bps": slippage_bps,
+                          "target_vol": target_vol, "min_adv_cr": min_adv_cr,
+                          "max_ann_vol": max_ann_vol, "slippage_bps": slippage_bps,
+                          "survivorship_haircut_pct": float(survivorship_haircut_pct),
                       })
 
 
@@ -666,11 +707,13 @@ def _summarize(n_syms, init_cap, day_rows, max_dd, tot_charges, tot_slip, tot_tu
     is_m = _metrics_for_slice(day_rows[:split_i])
     oos_m = _metrics_for_slice(day_rows[split_i:])
 
-    # Conservative survivorship-bias haircut (-5% CAGR per SSRN 7600719)
-    surv_adj_cagr = round(full["cagr_pct"] - 5.0, 2)
+    # Conservative survivorship-bias haircut per SSRN 7600719 (5% Core-150 / 6% Full Nifty 500)
+    haircut_pct = float(params.get("survivorship_haircut_pct", 5.0))
+    surv_adj_cagr = round(full["cagr_pct"] - haircut_pct, 2)
 
     return {
         "schema": "day-trader-momentum-core/v1",
+        "mode": params.get("mode", "core150"),
         "universe_size": n_syms,
         "params": params,
         "date_range": full["date_range"],
@@ -707,18 +750,21 @@ def format_report_text(res):
     b = res.get("benchmark_nsei") or {}
     is_m = res["in_sample"]
     oos_m = res["out_of_sample"]
+    haircut_pct = float(p.get("survivorship_haircut_pct", 5.0))
+    mode_tag = str(res.get("mode") or p.get("mode") or "core150").upper()
     lines = [
-        "=== Core Sleeve: 10-Year NSE Cross-Sectional Momentum (CNC, INR 0 Brokerage) ===",
+        "=== Core Sleeve [%s]: 10-Year NSE Cross-Sectional Momentum (CNC, INR 0 Brokerage) ===" % mode_tag,
         "Window     : %s .. %s (%d sessions / %.1f yrs | %d stocks)" % (
             res["date_range"][0], res["date_range"][1], res["sessions"], res["years"], res["universe_size"]),
-        "Config     : top=%d (keep=%d) | reb=%dd | %s | %s | stockSMA=%d | regimeSMA=%d (bear=%.0f%%) | cash=%.1f%% | slip=%.0fbps" % (
+        "Config     : top=%d (keep=%d) | reb=%dd | %s | %s | stockSMA=%d | regimeSMA=%d (bear=%.0f%%) | ADV>=%.0fCr | cash=%.1f%% | slip=%.0fbps" % (
             p["top_n"], p["keep_rank"], p["rebalance_days"], p["score_mode"], p["weighting"],
-            p["stock_sma"], p["regime_sma"], p["bear_exposure"] * 100, p["cash_yield_pct"], p["slippage_bps"]),
+            p["stock_sma"], p["regime_sma"], p["bear_exposure"] * 100,
+            float(p.get("min_adv_cr", 5.0)), p["cash_yield_pct"], p["slippage_bps"]),
         "Equity     : INR %s -> INR %s (Net INR %s, %+.1f%%)" % (
             _fmt_inr(res["initial_capital_inr"], 0), _fmt_inr(res["final_equity_inr"], 0),
             _fmt_inr(res["net_pnl_inr"], 0, True), res["total_return_pct"]),
-        "Returns    : CAGR=%+.2f%% (Survivorship-adjusted -5%% haircut: %+.2f%%) | Avg/session: INR %s" % (
-            res["cagr_pct"], res["survivorship_adjusted_cagr_pct"], _fmt_inr(res["avg_daily_net_inr"], 0, True)),
+        "Returns    : CAGR=%+.2f%% (Survivorship-adjusted -%.0f%% haircut: %+.2f%%) | Avg/session: INR %s" % (
+            res["cagr_pct"], haircut_pct, res["survivorship_adjusted_cagr_pct"], _fmt_inr(res["avg_daily_net_inr"], 0, True)),
         "Risk       : Sharpe=%.2f | Sortino=%.2f | MaxDD=%.2f%% | Calmar=%.2f | AvgExposure=%.1f%% | BearDays=%d" % (
             res["sharpe"], res["sortino"], res["max_drawdown_pct"], res["calmar"],
             res["avg_equity_exposure_pct"], res["bear_regime_days"]),
@@ -745,7 +791,7 @@ def format_report_text(res):
 
 # ---------------------------------------------------------------- CLI
 
-def _read_syms(a):
+def _read_syms(a, default_limit=150):
     syms = []
     if a.symbols:
         for t in re.split(r"[,\s]+", a.symbols):
@@ -763,26 +809,39 @@ def _read_syms(a):
     for s in syms:
         if s and not s.startswith("^") and s not in out:
             out.append(s)
-    if a.limit:
-        out = out[:a.limit]
+    lim = default_limit if a.limit is None else a.limit
+    if lim and lim > 0:
+        out = out[:lim]
     if not out:
         raise MomError("provide --symbols or --universe")
     return out
 
 
 def cmd_fetch(a):
-    os.makedirs(a.out, exist_ok=True)
-    syms = _read_syms(a)
+    mode_key, mcfg = resolve_mode_defaults(a.mode)
+    out_dir = a.out or mcfg["default_dir"]
+    os.makedirs(out_dir, exist_ok=True)
+    syms = _read_syms(a, default_limit=mcfg["limit"])
     all_targets = ["^NSEI"] + syms
-    ok, failed = 0, {}
+    seed_dir = getattr(a, "seed_dir", None)
+    ok, seeded, failed = 0, 0, {}
+    net_calls = 0
     for i, sym in enumerate(all_targets):
         fname = "%s.json.gz" % sym.replace("^", "IDX_")
-        out_p = os.path.join(a.out, fname)
+        out_p = os.path.join(out_dir, fname)
         if a.resume and os.path.isfile(out_p):
             ok += 1
             continue
-        if i and a.pause:
+        if seed_dir:
+            seed_p = os.path.join(seed_dir, fname)
+            if os.path.isfile(seed_p):
+                shutil.copy2(seed_p, out_p)
+                ok += 1
+                seeded += 1
+                continue
+        if net_calls and a.pause:
             _sleep(a.pause)
+        net_calls += 1
         try:
             doc = fetch_yahoo_daily(sym, rng=a.range)
             with gzip.open(out_p, "wt", encoding="utf-8") as fh:
@@ -790,27 +849,41 @@ def cmd_fetch(a):
             ok += 1
         except MomError as exc:
             failed[sym] = str(exc)
-        if not a.json and (i + 1) % 30 == 0:
-            print("  fetched %d/%d (%d ok, %d failed)..." % (i + 1, len(all_targets), ok, len(failed)), file=sys.stderr)
-    rep = {"out": a.out, "range": a.range, "requested": len(all_targets), "saved": ok, "failed": failed}
+        if not a.json and (i + 1) % 50 == 0:
+            print("  [%s] progress %d/%d (%d ok, %d seeded, %d failed)..." % (
+                mode_key, i + 1, len(all_targets), ok, seeded, len(failed)), file=sys.stderr)
+    rep = {"mode": mode_key, "out": out_dir, "range": a.range, "requested": len(all_targets),
+           "saved": ok, "seeded": seeded, "fetched": net_calls - len(failed), "failed": failed}
     if a.json:
         print(json.dumps(rep, indent=2))
     else:
-        print("Fetched %d/%d daily charts (%s) -> %s (%d failed)." % (
-            ok, len(all_targets), a.range, a.out, len(failed)))
+        print("Mode [%s]: %d/%d daily charts (%s) -> %s (%d seeded, %d fetched, %d failed)." % (
+            mode_key, ok, len(all_targets), a.range, out_dir, seeded, max(0, net_calls - len(failed)), len(failed)))
     return 0 if ok > 1 else 1
 
 
+def _pick(val, fallback):
+    return fallback if val is None else val
+
+
 def cmd_run(a):
-    stocks, bench = load_daily_dir(a.dir)
+    mode_key, mcfg = resolve_mode_defaults(a.mode)
+    data_dir = a.dir or mcfg["default_dir"]
+    stocks, bench = load_daily_dir(data_dir)
     res = run_backtest(
-        stocks, bench, capital=a.capital, top_n=a.top_n, keep_rank=a.keep_rank,
+        stocks, bench, capital=a.capital,
+        top_n=_pick(a.top_n, mcfg["top_n"]),
+        keep_rank=_pick(a.keep_rank, mcfg["keep_rank"]),
         rebalance_days=a.rebalance_days, lookback_long=a.lookback_long,
         lookback_short=a.lookback_short, skip_days=a.skip_days, score_mode=a.score_mode,
         weighting=a.weighting, stock_sma=a.stock_sma, regime_sma=a.regime_sma,
         bear_exposure=a.bear_exposure, cash_yield_pct=a.cash_yield,
-        target_vol=a.target_vol, min_price=a.min_price, min_adv_cr=a.min_adv_cr,
-        slippage_bps=a.slippage_bps, start_date=a.start_date, end_date=a.end_date,
+        target_vol=a.target_vol, min_price=a.min_price,
+        min_adv_cr=_pick(a.min_adv_cr, mcfg["min_adv_cr"]),
+        max_ann_vol=_pick(a.max_ann_vol, mcfg["max_ann_vol"]),
+        slippage_bps=_pick(a.slippage_bps, mcfg["slippage_bps"]),
+        start_date=a.start_date, end_date=a.end_date,
+        mode=mode_key,
     )
     if a.out:
         d = os.path.dirname(a.out)
@@ -827,31 +900,50 @@ def cmd_run(a):
 
 
 def cmd_sweep(a):
-    stocks, bench = load_daily_dir(a.dir)
-    configs = [
-        ("Top 15 | inv-vol | 200DMA->cash | 21d", dict(top_n=15, keep_rank=25, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
-        ("Top 15 | inv-vol | 200DMA->half | 21d", dict(top_n=15, keep_rank=25, weighting="inv-vol", regime_sma=200, bear_exposure=0.5, rebalance_days=21)),
-        ("Top 15 | equal   | 200DMA->cash | 21d", dict(top_n=15, keep_rank=25, weighting="equal",   regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
-        ("Top 15 | inv-vol | NO regime    | 21d", dict(top_n=15, keep_rank=25, weighting="inv-vol", regime_sma=0,   bear_exposure=1.0, rebalance_days=21)),
-        ("Top 10 | inv-vol | 200DMA->cash | 21d", dict(top_n=10, keep_rank=18, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
-        ("Top 20 | inv-vol | 200DMA->cash | 21d", dict(top_n=20, keep_rank=30, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
-        ("Top 15 | inv-vol | 200DMA->cash | 10d", dict(top_n=15, keep_rank=25, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=10)),
-        ("Top 15 | inv-vol | VolTgt 15%   | 21d", dict(top_n=15, keep_rank=25, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21, target_vol=0.15)),
-    ]
+    mode_key, mcfg = resolve_mode_defaults(a.mode)
+    data_dir = a.dir or mcfg["default_dir"]
+    slip_bps = _pick(a.slippage_bps, mcfg["slippage_bps"])
+    min_adv = _pick(a.min_adv_cr, mcfg["min_adv_cr"])
+    max_vol = _pick(a.max_ann_vol, mcfg["max_ann_vol"])
+    stocks, bench = load_daily_dir(data_dir)
+    if mode_key == "nifty500":
+        configs = [
+            ("Top 20 | inv-vol | 200DMA->cash | 21d", dict(top_n=20, keep_rank=35, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
+            ("Top 20 | inv-vol | VolTgt 15%   | 21d", dict(top_n=20, keep_rank=35, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21, target_vol=0.15)),
+            ("Top 20 | inv-vol | 200DMA->half | 21d", dict(top_n=20, keep_rank=35, weighting="inv-vol", regime_sma=200, bear_exposure=0.5, rebalance_days=21)),
+            ("Top 20 | equal   | 200DMA->cash | 21d", dict(top_n=20, keep_rank=35, weighting="equal",   regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
+            ("Top 20 | inv-vol | NO regime    | 21d", dict(top_n=20, keep_rank=35, weighting="inv-vol", regime_sma=0,   bear_exposure=1.0, rebalance_days=21)),
+            ("Top 15 | inv-vol | 200DMA->cash | 21d", dict(top_n=15, keep_rank=25, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
+            ("Top 15 | inv-vol | VolTgt 15%   | 21d", dict(top_n=15, keep_rank=25, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21, target_vol=0.15)),
+            ("Top 25 | inv-vol | 200DMA->cash | 21d", dict(top_n=25, keep_rank=40, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
+            ("Top 30 | inv-vol | 200DMA->cash | 21d", dict(top_n=30, keep_rank=45, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
+        ]
+    else:
+        configs = [
+            ("Top 15 | inv-vol | 200DMA->cash | 21d", dict(top_n=15, keep_rank=25, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
+            ("Top 15 | inv-vol | 200DMA->half | 21d", dict(top_n=15, keep_rank=25, weighting="inv-vol", regime_sma=200, bear_exposure=0.5, rebalance_days=21)),
+            ("Top 15 | equal   | 200DMA->cash | 21d", dict(top_n=15, keep_rank=25, weighting="equal",   regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
+            ("Top 15 | inv-vol | NO regime    | 21d", dict(top_n=15, keep_rank=25, weighting="inv-vol", regime_sma=0,   bear_exposure=1.0, rebalance_days=21)),
+            ("Top 10 | inv-vol | 200DMA->cash | 21d", dict(top_n=10, keep_rank=18, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
+            ("Top 20 | inv-vol | 200DMA->cash | 21d", dict(top_n=20, keep_rank=30, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21)),
+            ("Top 15 | inv-vol | 200DMA->cash | 10d", dict(top_n=15, keep_rank=25, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=10)),
+            ("Top 15 | inv-vol | VolTgt 15%   | 21d", dict(top_n=15, keep_rank=25, weighting="inv-vol", regime_sma=200, bear_exposure=0.0, rebalance_days=21, target_vol=0.15)),
+        ]
     rows = []
     for lb, kw in configs:
         r = run_backtest(stocks, bench, capital=a.capital, cash_yield_pct=a.cash_yield,
-                         slippage_bps=a.slippage_bps, **kw)
+                         min_adv_cr=min_adv, max_ann_vol=max_vol, slippage_bps=slip_bps,
+                         mode=mode_key, **kw)
         rows.append((lb, r))
     if a.json:
-        print(json.dumps([{"label": lb, "cagr": r["cagr_pct"], "sharpe": r["sharpe"],
+        print(json.dumps([{"mode": mode_key, "label": lb, "cagr": r["cagr_pct"], "sharpe": r["sharpe"],
                            "max_dd": r["max_drawdown_pct"], "calmar": r["calmar"],
                            "oos_cagr": r["out_of_sample"]["cagr_pct"], "oos_sharpe": r["out_of_sample"]["sharpe"],
                            "oos_dd": r["out_of_sample"]["max_drawdown_pct"]} for lb, r in rows], indent=2))
     else:
         b = rows[0][1].get("benchmark_nsei") or {}
-        print("10-Year CNC Momentum Sweep (%d stocks | INR %s | slip=%.0fbps | cash=%.1f%% | ^NSEI CAGR=%+.1f%% Sh=%.2f DD=%.1f%%)" % (
-            len(stocks), _fmt_inr(a.capital, 0), a.slippage_bps, a.cash_yield,
+        print("10-Year CNC Momentum Sweep [%s] (%d stocks | INR %s | ADV>=%.0fCr | slip=%.0fbps | cash=%.1f%% | ^NSEI CAGR=%+.1f%% Sh=%.2f DD=%.1f%%)" % (
+            mode_key.upper(), len(stocks), _fmt_inr(a.capital, 0), min_adv, slip_bps, a.cash_yield,
             b.get("cagr_pct", 0.0), b.get("sharpe", 0.0), b.get("max_drawdown_pct", 0.0)))
         print("%-38s | %6s | %5s | %6s | %5s | %7s | %6s | %6s | %5s" % (
             "Config", "CAGR", "Shrp", "MaxDD", "Calm", "OOS%", "OOSSh", "OOSDD", "Turn"))
@@ -865,7 +957,12 @@ def cmd_sweep(a):
 
 
 def cmd_today(a):
-    stocks, bench = load_daily_dir(a.dir)
+    mode_key, mcfg = resolve_mode_defaults(a.mode)
+    data_dir = a.dir or mcfg["default_dir"]
+    top_n = _pick(a.top_n, mcfg["top_n"])
+    min_adv = _pick(a.min_adv_cr, mcfg["min_adv_cr"])
+    max_vol = _pick(a.max_ann_vol, mcfg["max_ann_vol"])
+    stocks, bench = load_daily_dir(data_dir)
     dates, bench_c, mat = _prepare_arrays(stocks, bench)
     idx = len(dates) - 1
     in_bear = False
@@ -875,8 +972,9 @@ def cmd_today(a):
         if win:
             b_sma = sum(win) / len(win)
             in_bear = bench_c[idx] < b_sma
-    ranked = score_universe_at(idx, mat, stock_sma=a.stock_sma, min_price=a.min_price, min_adv_cr=a.min_adv_cr)
-    chosen = ranked[:a.top_n]
+    ranked = score_universe_at(idx, mat, stock_sma=a.stock_sma, min_price=a.min_price,
+                               min_adv_cr=min_adv, max_ann_vol=max_vol)
+    chosen = ranked[:top_n]
     exposure = float(a.bear_exposure) if in_bear else 1.0
     raw_w = [1.0 / max(10.0, r["ann_vol_pct"]) for r in chosen] if chosen else []
     sw = sum(raw_w) or 1.0
@@ -891,6 +989,7 @@ def cmd_today(a):
         allocs.append(dict(r, weight_pct=round(wt * 100.0, 2), shares=sh, amount_inr=actual))
     liquid_inr = round(max(0.0, a.capital - used), 2)
     doc = {
+        "mode": mode_key, "universe_size": len(stocks),
         "as_of": dates[idx], "regime": "BEAR (Nifty < 200-DMA)" if in_bear else "BULL (Nifty >= 200-DMA)",
         "nifty_close": round(bench_c[idx], 2) if bench_c[idx] else None,
         "nifty_200dma": round(b_sma, 2) if b_sma else None,
@@ -900,8 +999,8 @@ def cmd_today(a):
     if a.json:
         print(json.dumps(doc, indent=2))
     else:
-        print("NSE Momentum Core Portfolio as of %s | Regime: %s (Nifty %s vs 200-DMA %s)" % (
-            doc["as_of"], doc["regime"], doc["nifty_close"], doc["nifty_200dma"]))
+        print("NSE Momentum Core [%s | %d stocks] as of %s | Regime: %s (Nifty %s vs 200-DMA %s)" % (
+            mode_key.upper(), len(stocks), doc["as_of"], doc["regime"], doc["nifty_close"], doc["nifty_200dma"]))
         print("Capital: INR %s | Equity: INR %s | LiquidBees Cash: INR %s" % (
             _fmt_inr(a.capital, 0), _fmt_inr(used, 0), _fmt_inr(liquid_inr, 0)))
         print("%-12s | %6s | %7s | %7s | %6s | %8s | %5s | %10s" % (
@@ -919,34 +1018,40 @@ def build_parser():
     sub = ap.add_subparsers(dest="cmd")
 
     p = sub.add_parser("fetch", help="download 10y daily Yahoo .NS charts + ^NSEI benchmark")
+    p.add_argument("--mode", choices=sorted(MODES.keys()), default="core150",
+                   help="universe preset: core150 (150 cap) or nifty500 (full Nifty 500, separate folder)")
     p.add_argument("--symbols", help="comma/space separated NSE symbols")
     p.add_argument("--universe", help="universe.txt (e.g. nifty500.txt)")
-    p.add_argument("--limit", type=int, default=150)
+    p.add_argument("--limit", type=int, default=None, help="max symbols (0 = all; defaults to mode preset)")
     p.add_argument("--range", default="10y")
     p.add_argument("--pause", type=float, default=PAUSE)
     p.add_argument("--resume", action="store_true")
-    p.add_argument("--out", default=os.path.join("trader", "sim", "mom10y"))
+    p.add_argument("--seed-dir", help="optional existing chart dir to copy cached symbols from before fetching")
+    p.add_argument("--out", default=None, help="output dir (defaults to mode preset)")
     p.add_argument("--json", action="store_true")
 
     for name, htxt in (("run", "run 10-year CNC momentum backtest"),
                        ("sweep", "run robustness matrix"),
                        ("today", "show current ranked top-N allocation")):
         p = sub.add_parser(name, help=htxt)
-        p.add_argument("--dir", required=True, help="directory of daily Yahoo .json.gz files")
+        p.add_argument("--mode", choices=sorted(MODES.keys()), default="core150",
+                       help="universe preset: core150 (top=15, ADV>=5Cr, 10bps) or nifty500 (top=20, ADV>=10Cr, 15bps)")
+        p.add_argument("--dir", default=None, help="directory of daily Yahoo .json.gz files (defaults to mode preset)")
         p.add_argument("--capital", type=float, default=1000000.0)
+        p.add_argument("--min-adv-cr", type=float, default=None, help="min 20d avg turnover in INR Crores (defaults to mode preset)")
+        p.add_argument("--max-ann-vol", type=float, default=None, help="max 60d annualized stock vol (defaults to mode preset)")
         p.add_argument("--json", action="store_true")
         if name in ("run", "today"):
-            p.add_argument("--top-n", type=int, default=15)
+            p.add_argument("--top-n", type=int, default=None, help="target holdings count (defaults to mode preset)")
             p.add_argument("--stock-sma", type=int, default=100)
             p.add_argument("--regime-sma", type=int, default=200)
             p.add_argument("--bear-exposure", type=float, default=0.0)
             p.add_argument("--min-price", type=float, default=50.0)
-            p.add_argument("--min-adv-cr", type=float, default=5.0)
         if name in ("run", "sweep"):
             p.add_argument("--cash-yield", type=float, default=6.0, help="LiquidBees / T-bill annual yield %% (default 6.0)")
-            p.add_argument("--slippage-bps", type=float, default=10.0, help="per-leg delivery slippage bps (default 10)")
+            p.add_argument("--slippage-bps", type=float, default=None, help="per-leg delivery slippage bps (defaults to mode preset)")
         if name == "run":
-            p.add_argument("--keep-rank", type=int, default=25)
+            p.add_argument("--keep-rank", type=int, default=None, help="hysteresis keep rank (defaults to mode preset)")
             p.add_argument("--rebalance-days", type=int, default=21)
             p.add_argument("--lookback-long", type=int, default=126)
             p.add_argument("--lookback-short", type=int, default=63)
