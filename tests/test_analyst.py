@@ -161,6 +161,39 @@ class CompanyMatching(unittest.TestCase):
         self.assertFalse(facts._rss_matches("Bank of India", "", "", "SBIN", "State Bank of India"))
         self.assertTrue(facts._rss_matches("State Bank of India", "", "", "SBIN", "State Bank of India"))
         self.assertTrue(facts._rss_matches("Infosys Ltd", "", "", "INFY", "Infosys Limited"))
+        # Word ticker OIL does not match ONGC's crude-oil description; LT matches without universe.txt
+        self.assertFalse(facts._rss_matches("Oil and Natural Gas Corporation Limited",
+                                            "Crude oil output rose", "https://example/ONGC_1.pdf", "OIL", None))
+        self.assertTrue(facts._rss_matches("Larsen & Toubro Limited", "Results", "", "LT", None))
+
+    def test_spliced_revenue_yoy_and_stale_ttm_eps_are_not_mixed(self):
+        doc_mix = {"timeseries": {"result": [
+            {"meta": {"type": ["quarterlyOperatingRevenue"]}, "quarterlyOperatingRevenue": [
+                {"asOfDate": "2026-09-30", "reportedValue": {"raw": 100e7}, "currencyCode": "INR"},
+                {"asOfDate": "2026-06-30", "reportedValue": {"raw": 95e7}},
+                {"asOfDate": "2026-03-31", "reportedValue": {"raw": 90e7}},
+                {"asOfDate": "2025-12-31", "reportedValue": {"raw": 85e7}},
+            ]},
+            {"meta": {"type": ["quarterlyTotalRevenue"]}, "quarterlyTotalRevenue": [
+                {"asOfDate": "2025-09-30", "reportedValue": {"raw": 200e7}},
+            ]},
+            {"meta": {"type": ["quarterlyNetIncome"]}, "quarterlyNetIncome": [
+                {"asOfDate": "2026-09-30", "reportedValue": {"raw": 20e7}},
+                {"asOfDate": "2026-06-30", "reportedValue": {"raw": 19e7}},
+                {"asOfDate": "2026-03-31", "reportedValue": {"raw": 18e7}},
+                {"asOfDate": "2025-12-31", "reportedValue": {"raw": 17e7}},
+            ]},
+            {"meta": {"type": ["quarterlyDilutedEPS"]}, "quarterlyDilutedEPS": [
+                {"asOfDate": "2026-03-31", "reportedValue": {"raw": 10.0}},
+                {"asOfDate": "2025-12-31", "reportedValue": {"raw": 10.0}},
+                {"asOfDate": "2025-09-30", "reportedValue": {"raw": 10.0}},
+                {"asOfDate": "2025-06-30", "reportedValue": {"raw": 10.0}},
+            ]},
+        ]}}
+        res = facts.analyse(doc_mix, "TESTBANK")
+        self.assertIsNone(res["rows"][0]["revenue_yoy"])
+        self.assertNotIn("eps_diluted", res["ttm"])
+        self.assertIsNone(facts.metrics_row("TESTBANK", res)["eps_ttm"])
 
 
 if __name__ == "__main__":

@@ -34,9 +34,11 @@ python3 "${CLAUDE_SKILL_DIR}/exit.py" plan --symbol RELIANCE --entry 1285.50 --o
 python3 "${CLAUDE_SKILL_DIR}/exit.py" show                          # the current trader/plan.json
 ```
 
-Other flags: `--flat-by 15:15`, `--json`, `--now "2026-12-11 10:00"` (IST),
-`--entry PRICE` with a waiting entry.json to plan ahead, `--setup level`,
-`--offline FILE`.
+Other flags: `--flat-by 15:15`, `--tick-size 0.10` (or `"tick_sizes"` in
+`trader/config.json` when NSE's monthly tick from last month's close differs
+from today's price band), `--json`, `--now "2026-12-11 10:00"` (IST),
+`--entry PRICE` (preserves `entry_time` / `entry_bar` when `entry.json` has
+triggered, or plans ahead on a waiting setup), `--setup level`, `--offline FILE`.
 
 ## What it reads and writes
 

@@ -152,8 +152,10 @@ def clock24(minutes):
 
 def normalize_symbol(sym):
     s = (sym or "").strip().upper()
-    if s.startswith("NSE:"):
-        s = s[4:]
+    for pfx in ("NSE:", "BSE:", "NFO:", "BFO:"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
     if s.endswith(".NS") or s.endswith(".BO"):
         s = s[:-3]
     return s
@@ -347,6 +349,8 @@ def _eval_bar_step(op, hi, lo, cl, stop, sl_lim, target, long, outcome, exit_px,
             return "stop", (op if op <= sl_lim else sl_lim), False, gapped
         return None, None, True, gapped
     if long:
+        if op >= target:
+            return "target", op, False, False
         if lo <= stop:
             if op >= stop:
                 return "stop", stop, False, False
@@ -358,6 +362,8 @@ def _eval_bar_step(op, hi, lo, cl, stop, sl_lim, target, long, outcome, exit_px,
         if hi >= target:
             return "target", (op if op >= target else target), False, False
     else:
+        if op <= target:
+            return "target", op, False, False
         if hi >= stop:
             if op <= stop:
                 return "stop", stop, False, False
@@ -371,12 +377,14 @@ def _eval_bar_step(op, hi, lo, cl, stop, sl_lim, target, long, outcome, exit_px,
     return None, None, False, gapped
 
 
-def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=2, side="buy", stop_limit=None):
+def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=2, side="buy",
+             stop_limit=None, tick_size=None):
     """Monte Carlo replays of bars k+1..last, modeling SL-limit gap slippage and non-fills."""
     long = side == "buy"
     risk = (entry - stop) if long else (stop - entry)
     r_target = round(((target - entry) if long else (entry - target)) / risk, 4)
-    sl_lim = stop_limit if stop_limit is not None else sl_limit_price(stop, long, tick_for(entry))
+    step = tick_size or tick_for(entry)
+    sl_lim = stop_limit if stop_limit is not None else sl_limit_price(stop, long, step)
 
     def slot(rng, i):
         return i if window == 0 else min(SESSION_BARS - 1, max(1, i + rng.randint(-window, window)))
@@ -494,27 +502,53 @@ def opening_range(D, n):
     return max(b["h"] for b in rows), min(b["l"] for b in rows)
 
 
-def rule_stop(rule, oh, ol, entry, long):
+def _atr_at_bar(prev_D, cur_D, upto_idx, n=14):
+    """Intraday 14-bar ATR up to cur_D[upto_idx], drawing prior-session bars when needed."""
+    trs = []
+    if prev_D:
+        pc = None
+        for b in prev_D:
+            tr = b["h"] - b["l"]
+            if pc is not None:
+                tr = max(tr, abs(b["h"] - pc), abs(b["l"] - pc))
+            trs.append(tr)
+            pc = b["c"]
+    pc = None
+    for b in cur_D[:upto_idx + 1]:
+        tr = b["h"] - b["l"]
+        if pc is not None:
+            tr = max(tr, abs(b["h"] - pc), abs(b["l"] - pc))
+        trs.append(tr)
+        pc = b["c"]
+    use = trs[-n:]
+    return (sum(use) / float(len(use))) if use else 0.0
+
+
+def rule_stop(rule, oh, ol, entry, long, atr_val=None, step=None):
     r = rule["stop_rule"]
-    step = tick_for(entry)
+    step = step or rule.get("tick_size") or tick_for(entry)
     if r == "or_mid":
         return tick_away((oh + ol) / 2, long, step)
     if r in ("or_low", "or_high"):
         return tick_away(ol if long else oh, long, step)
+    if r == "atr" and atr_val and atr_val > 0:
+        dist = float(rule.get("atr_mult") or 1.5) * atr_val
+        return tick_away(entry - dist if long else entry + dist, long, step)
     frac = rule["stop_pct"] / 100.0
     return tick_away(entry * (1 - frac) if long else entry * (1 + frac), long, step)
 
 
 def history_replay(sessions, rule, last, side="buy"):
-    """The plan's live rule (including entry window, volume filter, and SL-limit gaps) on past full sessions."""
+    """The plan's live rule (including entry window, volume filter, ATR/OR/pct stop, and SL-limit gaps) on past sessions."""
     long = side == "buy"
     n = rule["or_minutes"] // 5
     before_min = parse_clock(rule.get("no_entries_before") or DEFAULT_NO_ENTRIES_BEFORE, "no_entries_before")
     after_min = parse_clock(rule.get("no_entries_after") or DEFAULT_NO_ENTRIES_AFTER, "no_entries_after")
     min_vx = rule.get("min_volume_x")
+    fixed_tick = rule.get("tick_size")
     trades = []
     gap_cnt = unfilled_cnt = 0
-    for d, D in sessions:
+    for s_idx, (d, D) in enumerate(sessions):
         if any(D[j].get("filled") for j in range(n)):
             continue
         oh, ol = opening_range(D, n)
@@ -534,12 +568,14 @@ def history_replay(sessions, rule, last, side="buy"):
             break
         if kk is None:
             continue
-        e = tick_near(D[kk]["c"])
-        s = rule_stop(rule, oh, ol, e, long)
+        step = fixed_tick or tick_for(D[kk]["c"])
+        e = tick_near(D[kk]["c"], step)
+        prev_D = sessions[s_idx - 1][1] if s_idx > 0 else None
+        atr_val = _atr_at_bar(prev_D, D, kk) if rule["stop_rule"] == "atr" else None
+        s = rule_stop(rule, oh, ol, e, long, atr_val=atr_val, step=step)
         risk = (e - s) if long else (s - e)
         if risk <= 0:
             continue
-        step = tick_for(e)
         sl_lim = sl_limit_price(s, long, step)
         t = tick_near(e + rule["target_r"] * risk, step) if long else tick_near(e - rule["target_r"] * risk, step)
         oc = exit_px = None
@@ -696,47 +732,69 @@ def normalize_plan(raw, src="flags"):
     min_vx = None
     if raw.get("min_volume_x") is not None:
         min_vx = _num(raw["min_volume_x"], "min_volume_x")
+    tick_sz = _num(raw["tick_size"], "tick_size") if raw.get("tick_size") is not None else tick_for(entry)
     sl_lim = _num(raw["stop_limit"], "stop_limit") if raw.get("stop_limit") is not None else sl_limit_price(
-        stop, long, tick_for(entry))
-    return {
+        stop, long, tick_sz)
+    out_plan = {
         "exchange": "NSE", "symbol": sym, "side": side, "date": date, "setup": str(raw.get("setup") or "orb"),
         "entry": entry, "entry_time": clock12(OPEN_MIN + 5 * (k + 1)), "entry_bar": k,
         "stop": stop, "stop_limit": sl_lim, "target": target, "risk_per_share": round(risk, 2),
+        "tick_size": tick_sz,
         "target_r": round(((target - entry) if long else (entry - target)) / risk, 2),
         "opening_range": dict(orng, minutes=or_min) if isinstance(orng, dict) else {"minutes": or_min},
         "no_entries_before": no_before, "no_entries_after": no_after, "min_volume_x": min_vx,
         "stop_rule": str(raw.get("stop_rule") or "auto"), "interval": "5m",
         "flat_by": raw.get("flat_by"), "from": src,
     }
+    if raw.get("stop_param") is not None:
+        out_plan["stop_param"] = _num(raw["stop_param"], "stop_param")
+    if raw.get("atr") is not None:
+        out_plan["atr"] = _num(raw["atr"], "atr")
+    return out_plan
 
 
-def resolve_rule(plan, entry_day):
+def resolve_rule(plan, entry_day, prev_session=None):
     if plan["setup"].lower() != "orb":
         return None
     long = plan["side"] == "buy"
     n = plan["opening_range"]["minutes"] // 5
-    rule = {"setup": "orb", "or_minutes": plan["opening_range"]["minutes"], "stop_rule": plan["stop_rule"],
+    raw_sr = str(plan.get("stop_rule") or "auto").lower()
+    rule = {"setup": "orb", "or_minutes": plan["opening_range"]["minutes"], "stop_rule": raw_sr,
             "target_r": plan["target_r"],
             "no_entries_before": plan.get("no_entries_before") or DEFAULT_NO_ENTRIES_BEFORE,
             "no_entries_after": plan.get("no_entries_after") or DEFAULT_NO_ENTRIES_AFTER,
             "stop_pct": round(100.0 * plan["risk_per_share"] / plan["entry"], 4)}
     if plan.get("min_volume_x") is not None:
         rule["min_volume_x"] = plan["min_volume_x"]
+    if plan.get("tick_size") is not None:
+        rule["tick_size"] = plan["tick_size"]
     far = "or_low" if long else "or_high"
-    if rule["stop_rule"] == "auto":
+    if raw_sr == "auto":
         rule["stop_rule"] = "pct"
         if all(i in entry_day for i in range(n)):
             oh, ol = opening_range(entry_day, n)
-            step = tick_for(plan["entry"])
+            step = plan.get("tick_size") or tick_for(plan["entry"])
             if abs(tick_away((oh + ol) / 2, long, step) - plan["stop"]) < step + 0.005:
                 rule["stop_rule"] = "or_mid"
             elif abs(tick_away(ol if long else oh, long, step) - plan["stop"]) < step + 0.005:
                 rule["stop_rule"] = far
-    elif rule["stop_rule"] in ("or_low", "or_high") and rule["stop_rule"] != far:
+    elif raw_sr == "atr":
+        mult = plan.get("stop_param")
+        if mult is None and plan.get("atr"):
+            mult = round(plan["risk_per_share"] / float(plan["atr"]), 4)
+        if mult is None:
+            cur_bars = [entry_day[i] for i in sorted(entry_day) if i <= plan["entry_bar"]]
+            atr_est = _atr_at_bar(prev_session, cur_bars, len(cur_bars) - 1) if cur_bars else 0.0
+            mult = round(plan["risk_per_share"] / atr_est, 4) if atr_est > 0 else 1.5
+        rule["stop_rule"] = "atr"
+        rule["atr_mult"] = round(float(mult), 4)
+    elif raw_sr == "price":
+        rule["stop_rule"] = "price_pct"
+    elif raw_sr in ("or_low", "or_high") and raw_sr != far:
         rule["stop_rule"] = "pct"
-    elif rule["stop_rule"] not in ("or_mid", far):
+    elif raw_sr not in ("or_mid", far):
         rule["stop_rule"] = "pct"
-    if rule["stop_rule"] != "pct":
+    if rule["stop_rule"] not in ("pct", "price_pct"):
         del rule["stop_pct"]
     return rule
 
@@ -835,9 +893,15 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
         raise TMError("no complete 5-minute bars for %s in the data" % sym)
     k = plan["entry_bar"]
     end_min = CLOSE_MIN
-    until_min = end_min if until is None else parse_clock(until, "--until")
-    if (until_min - OPEN_MIN) % 5 or until_min > end_min:
-        raise TMError("--until must be on the 5-minute grid and no later than %s IST" % clock12(end_min))
+    if until is not None:
+        until_min = parse_clock(until, "--until")
+        if (until_min - OPEN_MIN) % 5 or until_min > end_min:
+            raise TMError("--until must be on the 5-minute grid and no later than %s IST" % clock12(end_min))
+    elif plan.get("flat_by"):
+        fb_min = min(end_min, parse_clock(plan["flat_by"], "flat_by"))
+        until_min = OPEN_MIN + ((fb_min - OPEN_MIN) // 5) * 5
+    else:
+        until_min = end_min
     last = (until_min - OPEN_MIN) // 5 - 1
     if last <= k:
         raise TMError("--until %s leaves nothing to replay after the %s entry" % (clock12(until_min),
@@ -860,14 +924,15 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
                       % (len(sessions), sym, plan["date"], MIN_SESSIONS))
     pool = build_pool(sessions)
     mc = simulate(pool, plan["entry"], plan["stop"], plan["target"], k, last, replays, seed, window, plan["side"],
-                  plan.get("stop_limit"))
+                  plan.get("stop_limit"), plan.get("tick_size"))
     mc = dict(mc, until=clock24(until_min), pool_sessions=len(sessions), pool_from=sessions[0][0],
               pool_to=sessions[-1][0],
               band_times=[clock24(OPEN_MIN + 5 * (j + 1)) for j in range(k, last + 1)])
-    rule = resolve_rule(plan, entry_day)
+    rule = resolve_rule(plan, entry_day, sessions[-1][1] if sessions else None)
     plan_out = {kk: v for kk, v in plan.items() if v is not None}
-    if rule:
+    if rule and plan_out.get("stop_rule") == "auto":
         plan_out["stop_rule"] = rule["stop_rule"]
+    if rule:
         history = history_replay(sessions, rule, last, plan["side"])
     else:
         history = {"sessions": len(sessions), "triggered": 0, "rule": None, "trades": [],
@@ -930,23 +995,31 @@ def report(doc):
     ]
     if h.get("rule"):
         ru = h["rule"]
-        stop_words = {"or_mid": "opening-range midpoint", "or_low": "opening-range low",
-                      "or_high": "opening-range high"}.get(ru["stop_rule"],
-                                                           "%.2f %% from the entry" % ru.get("stop_pct", 0))
+        if ru["stop_rule"] == "atr":
+            stop_words = "%gx ATR(14) from the entry" % ru.get("atr_mult", 1.5)
+            rule_kind = "the same rule"
+        elif ru["stop_rule"] == "price_pct":
+            stop_words = "fixed price stop approximated at %.2f %% from the entry" % ru.get("stop_pct", 0)
+            rule_kind = "an approximated rule"
+        else:
+            stop_words = {"or_mid": "opening-range midpoint", "or_low": "opening-range low",
+                          "or_high": "opening-range high"}.get(ru["stop_rule"],
+                                                               "%.2f %% from the entry" % ru.get("stop_pct", 0))
+            rule_kind = "the same rule"
         win_words = ", entries %s-%s IST" % (ru.get("no_entries_before", "09:30"),
                                              ru.get("no_entries_after", "15:00"))
         if ru.get("min_volume_x"):
             win_words += ", >= %.2fx range volume" % ru["min_volume_x"]
         if h["triggered"]:
-            lines.append("History: the same rule (%d-min opening range%s, stop at the %s, %gR target) on each of "
+            lines.append("History: %s (%d-min opening range%s, stop at the %s, %gR target) on each of "
                          "those %d real sessions fired %d times: %d target, %d stop%s, %d neither. Average R %+.3f."
-                         % (ru["or_minutes"], win_words, stop_words, ru["target_r"], h["sessions"], h["triggered"],
-                            h["target"], h["stop"],
+                         % (rule_kind, ru["or_minutes"], win_words, stop_words, ru["target_r"], h["sessions"],
+                            h["triggered"], h["target"], h["stop"],
                             (" (%d unfilled past SL limit)" % h["stop_unfilled"]) if h.get("stop_unfilled") else "",
                             h["close"], h["avg_R"]))
         else:
-            lines.append("History: the same rule (%d-min opening range%s) never fired in those %d sessions."
-                         % (ru["or_minutes"], win_words, h["sessions"]))
+            lines.append("History: %s (%d-min opening range%s) never fired in those %d sessions."
+                         % (rule_kind, ru["or_minutes"], win_words, h["sessions"]))
     else:
         lines.append("History: " + h.get("note", "skipped."))
     lines += ["", doc["verdict"]] + list(doc.get("verdict_notes") or []) + [""]

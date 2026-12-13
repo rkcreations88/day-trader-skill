@@ -63,12 +63,13 @@ bars), `--offline FILE` (saved Yahoo `.NS` chart JSON), `--now "2026-12-11 10:00
    protective SL-limit gap slippage and non-fills when price gaps and stays
    beyond the SL limit.
 3. **10,000 replays** give four odds: target first, stop first, neither
-   (still open at `--until`, default 15:30 IST or 15:15 flat-by), and green.
+   (still open at `--until`, defaulting to the plan's `flat_by` such as
+   `15:15 IST`, or `15:30 IST` when no `flat_by` is set), and green.
    R is before Indian charges; `/trader-budget` computes net R:R after STT,
    brokerage, exchange, SEBI, stamp duty and GST.
 4. **The history.** Re-runs the same opening-range rule (including NSE tick
-   rounding, entry window `no_entries_before`..`no_entries_after`, and any
-   `min_volume_x` filter) on every past full session in the 60-day data.
+   rounding, OR/ATR/pct stop rule, entry window `no_entries_before`..`no_entries_after`,
+   and any `min_volume_x` filter) on every past full session in the 60-day data.
 5. **The verdict.** Compares target's conditional share of resolved replays
    against break-even `1 / (1 + R)` while checking overall expectancy
    (`avg_R`) across all replays so timeout-dominated or negative-expectancy

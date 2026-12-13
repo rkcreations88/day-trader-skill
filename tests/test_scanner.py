@@ -254,6 +254,30 @@ class NseOrbAndDaily(unittest.TestCase):
         bars_after = scan.daily_closes(data["RELIANCE"], scan.parse_now("2026-12-10 15:30"))
         self.assertEqual(bars_after[-1][0], D(2026, 12, 10))
 
+    def test_daily_emits_level_for_entry_watchlist_and_survives_morning_volume_reset(self):
+        entry_mod = load("trader-entry", "entry")
+        data, _ = scan.load_offline(os.path.join(SDIR, "daily-spark-nse.json"))
+        # Simulate 09:16 IST when Yahoo resets regularMarketVolume to early morning prints (12,000)
+        morning = {k: dict(v, meta=dict(v["meta"], regularMarketVolume=12000)) for k, v in data.items()}
+        hits, counts, _ = scan.scan_daily(morning, ["RELIANCE", "INFY"], scan.parse_now("2026-12-11 09:16"), 20.0, 500000)
+        self.assertEqual(len(hits), 2)
+        self.assertTrue(all(isinstance(h.get("level"), float) and h["level"] > 0 for h in hits))
+
+        # End-to-end handoff: trader-scanner daily watchlist -> trader-entry watchlist --setup level
+        with tempfile.TemporaryDirectory() as d:
+            wl_path = os.path.join(d, "watchlist.json")
+            with open(wl_path, "w", encoding="utf-8") as fh:
+                json.dump({"hits": [h for h in hits if h["symbol"] == "RELIANCE"]}, fh)
+            with open(os.path.join(FIX, "trader-entry", "RELIANCE-2026-12-11-5m.json"), encoding="utf-8") as src, \
+                    open(os.path.join(d, "RELIANCE.json"), "w", encoding="utf-8") as dst:
+                dst.write(src.read())
+            out_e, err_e = io.StringIO(), io.StringIO()
+            with redirect_stdout(out_e), redirect_stderr(err_e):
+                rc = entry_mod.main(["watchlist", "--setup", "level", "--watchlist", wl_path,
+                                     "--offline", d, "--now", "2026-12-11 10:00"])
+            self.assertNotIn("needs a level", out_e.getvalue() + err_e.getvalue())
+            self.assertIn("RELIANCE", out_e.getvalue())
+
 
 
 class NseHeaders(unittest.TestCase):

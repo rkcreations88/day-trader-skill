@@ -54,7 +54,9 @@ ledger**:
 - Live Kite MCP order tools are **never called** while `"paper": true`.
 - After the user replies `yes`, `ticket.py approve` records the yes and
   `ticket.py result --status placed --filled-qty Q --filled-price P` updates
-  `trader/portfolio.json` (INR cash and NSE shares) and `trader/state/broker.json`.
+  `trader/portfolio.json` (INR cash net of per-leg Indian charges and
+  product-isolated `MIS` / `CNC` lots) and `trader/state/broker.json` (use
+  `--status cancelled` if an open order is cancelled unfilled).
 
 ## Zerodha Kite MCP Setup
 

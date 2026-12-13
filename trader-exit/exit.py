@@ -86,7 +86,8 @@ NOTE = ("A stop is a plan, not a guarantee: a gap, circuit limit lock or fast ma
 # + 2x(NSE txn 0.00307% + SEBI 0.0001%) * 1.18 GST) ~= 0.03548% of notional.
 MIS_STATUTORY_PCT = Decimal("0.0355")
 
-NSE_HOLIDAYS = {
+_FALLBACK_HOLIDAYS = {
+    "2026-01-15": "Municipal Corporation Election - Maharashtra",
     "2026-01-26": "Republic Day",
     "2026-03-03": "Holi",
     "2026-03-26": "Shri Ram Navami",
@@ -116,6 +117,25 @@ NSE_HOLIDAYS = {
     "2027-10-29": "Diwali Laxmi Pujan (Muhurat session only)",
     "2027-11-15": "Prakash Gurpurb Sri Guru Nanak Dev (provisional)",
 }
+_FALLBACK_SPECIAL_SESSIONS = {
+    "2026-02-01": {"name": "Union Budget special live session", "open": "09:15", "close": "15:30"},
+}
+
+
+def _load_nse_calendar():
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "trader-risk", "nse_calendar.json")
+    try:
+        with open(p, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        return (
+            dict(doc.get("holidays") or _FALLBACK_HOLIDAYS),
+            dict(doc.get("special_sessions") or _FALLBACK_SPECIAL_SESSIONS),
+        )
+    except (OSError, ValueError, TypeError):
+        return dict(_FALLBACK_HOLIDAYS), dict(_FALLBACK_SPECIAL_SESSIONS)
+
+
+NSE_HOLIDAYS, NSE_SPECIAL_SESSIONS = _load_nse_calendar()
 OPEN = datetime.time(9, 15)
 CLOSE = datetime.time(15, 30)
 
@@ -192,10 +212,54 @@ def ampm(t):
     return "%d:%02d %s" % (h, t.minute, "AM" if t.hour < 12 else "PM")
 
 
-def session(d):
+def _cfg_holidays(cfg):
+    raw = (cfg or {}).get("extra_holidays")
+    if isinstance(raw, dict):
+        return {str(k).strip(): str(v or "custom holiday") for k, v in raw.items() if str(k).strip()}
+    if isinstance(raw, list):
+        return {str(x).strip(): "custom holiday" for x in raw if str(x).strip()}
+    return {}
+
+
+def _cfg_special_sessions(cfg):
+    out = dict(NSE_SPECIAL_SESSIONS)
+    raw = (cfg or {}).get("special_sessions")
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if str(k).strip():
+                out[str(k).strip()] = v if isinstance(v, dict) else {"name": str(v or "special session")}
+    elif isinstance(raw, list):
+        for x in raw:
+            if str(x).strip():
+                out[str(x).strip()] = {"name": "special session"}
+    return out
+
+
+def trading_day(d, cfg=None):
+    iso_d = d.isoformat()
+    specials = _cfg_special_sessions(cfg)
+    if iso_d in specials:
+        sp = specials[iso_d]
+        return True, (sp.get("name") or "") if isinstance(sp, dict) else str(sp)
+    extra = _cfg_holidays(cfg)
+    if iso_d in extra:
+        return False, "NSE holiday: " + extra[iso_d]
+    if d.weekday() >= 5:
+        return False, "weekend"
+    name = NSE_HOLIDAYS.get(iso_d)
+    if name:
+        return False, "NSE holiday: " + name
+    return True, ""
+
+
+def session(d, cfg=None):
     """(open_time, close_time) in IST, or None if closed all day."""
-    if d.weekday() >= 5 or d.isoformat() in NSE_HOLIDAYS:
+    ok, _ = trading_day(d, cfg)
+    if not ok:
         return None
+    sp = _cfg_special_sessions(cfg).get(d.isoformat())
+    if isinstance(sp, dict) and sp.get("open") and sp.get("close"):
+        return parse_hhmm(sp["open"], "special_sessions.open"), parse_hhmm(sp["close"], "special_sessions.close")
     return OPEN, CLOSE
 
 
@@ -203,8 +267,10 @@ def session(d):
 
 def normalize_symbol(sym):
     s = (sym or "").strip().upper()
-    if s.startswith("NSE:"):
-        s = s[4:]
+    for pfx in ("NSE:", "BSE:", "NFO:", "BFO:"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
     if s.endswith(".NS") or s.endswith(".BO"):
         s = s[:-3]
     return s
@@ -305,12 +371,17 @@ def r_label(r):
 
 
 def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=None, or_low=None,
-            atr=None, atr_bars=None):
+            atr=None, atr_bars=None, tick_size=None):
     """The stop, the target and the risk, rounded to NSE ticks. Raises PlanError with the reason."""
     e_raw = D(entry)
     if e_raw <= 0:
         raise PlanError("the entry price must be above \u20b90")
-    tick = tick_for(e_raw)
+    if tick_size is not None:
+        tick = D(tick_size, "--tick-size").quantize(PAISA, rounding=ROUND_HALF_UP)
+        if tick <= 0:
+            raise PlanError("--tick-size must be above \u20b90")
+    else:
+        tick = tick_for(e_raw)
     e = round_tick(e_raw, tick)
     detail = ""
     if stop_rule in ("or_mid", "or_low"):
@@ -450,7 +521,8 @@ def load_chart(sym, interval, day, offline=None):
             raise PlanError("could not read %s: %s" % (path, e))
     else:
         back = (to_ist(utc_now()).date() - day).days
-        rng = "1d" if back <= 0 else "5d" if back <= 6 else "1mo" if back <= 28 else "60d"
+        # Fetch 5d for recent sessions so morning ORBs have prior-session bars for 14-bar ATR
+        rng = "5d" if back <= 6 else "1mo" if back <= 28 else "60d"
         if interval == "1m" and back > 6:
             raise PlanError("Yahoo keeps 1-minute bars for about a week")
         text = yahoo_get("/v8/finance/chart/%s?range=%s&interval=%s" % (
@@ -484,41 +556,49 @@ def load_chart(sym, interval, day, offline=None):
     return {"bars": bars, "data_time": meta.get("regularMarketTime")}
 
 
-def session_bars(chart, day, interval, upto_slot=None, now_utc=None):
-    """Closed, on-grid bars of one NSE IST session, oldest first."""
+def session_bars(chart, day, interval, upto_slot=None, now_utc=None, cfg=None):
+    """Closed, on-grid NSE session bars up to the entry bar (including prior sessions in chart for ATR)."""
     step = INTERVALS[interval]
-    s = session(day)
+    s = session(day, cfg)
     if not s:
         return []
-    open_dt = datetime.datetime.combine(day, s[0])
-    close_dt = datetime.datetime.combine(day, s[1])
     if now_utc is None and chart.get("data_time"):
         now_utc = utc_of(chart["data_time"])
     local = to_ist(now_utc) if now_utc else None
-    out = {}
+    by_day_slot = {}
     for b in chart["bars"]:
         if b["t"] % step:
             continue
         ist = to_ist(utc_of(b["t"]))
-        if ist.date() != day or not (open_dt <= ist < close_dt):
+        b_day = ist.date()
+        if b_day > day:
+            continue
+        bs = session(b_day, cfg)
+        if not bs:
+            continue
+        open_dt = datetime.datetime.combine(b_day, bs[0])
+        close_dt = datetime.datetime.combine(b_day, bs[1])
+        if not (open_dt <= ist < close_dt):
             continue
         if local and ist + datetime.timedelta(seconds=step) > local:
             continue
         slot = int((ist - open_dt).total_seconds()) // step
-        if upto_slot is not None and slot > upto_slot:
+        if b_day == day and upto_slot is not None and slot > upto_slot:
             continue
-        out[slot] = b
-    return [out[k] for k in sorted(out)]
+        by_day_slot[(b_day, slot)] = dict(b, day=b_day.isoformat(), slot=slot)
+    return [by_day_slot[k] for k in sorted(by_day_slot)]
 
 
 def atr_of(bars, n=ATR_BARS):
-    trs, prev = [], None
+    trs, prev, prev_day = [], None, None
     for b in bars:
         tr = b["h"] - b["l"]
-        if prev is not None:
+        b_day = b.get("day")
+        if prev is not None and (b_day is None or b_day == prev_day):
             tr = max(tr, abs(b["h"] - prev), abs(b["l"] - prev))
         trs.append(tr)
         prev = b["c"]
+        prev_day = b_day
     use = trs[-n:]
     return sum(use) / len(use), len(use)
 
@@ -542,6 +622,9 @@ def read_config(path):
         for k in DEFAULTS:
             if doc.get(k) is not None:
                 cfg[k] = doc[k]
+        for k in ("extra_holidays", "special_sessions", "tick_sizes"):
+            if doc.get(k) is not None:
+                cfg[k] = doc[k]
     return cfg
 
 
@@ -549,7 +632,7 @@ def resolve_flat_by(day, explicit, cfg, entry_time):
     """(HH:MM, note). Must be before the 15:30 IST NSE close."""
     t = parse_hhmm(explicit or cfg.get("flat_by") or DEFAULTS["flat_by"], "--flat-by" if explicit else "flat_by")
     note = ""
-    s = session(day) if day else None
+    s = session(day, cfg) if day else None
     if s:
         close_dt = datetime.datetime.combine(day, s[1])
         at = datetime.datetime.combine(day, t)
@@ -580,13 +663,15 @@ def gather(a):
                 "date": a.date, "entry_time": a.time, "entry_bar": a.entry_bar, "interval": a.interval or "5m",
                 "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes,
                 "no_entries_before": None, "no_entries_after": None,
-                "min_volume_x": getattr(a, "min_volume_x", None), "source": "flags"}
+                "min_volume_x": getattr(a, "min_volume_x", None),
+                "tick_size": getattr(a, "tick_size", None), "source": "flags"}
     else:
         path = a.from_path or "trader/entry.json"
         doc = read_json(path, "entry (run /trader-entry first, or give --symbol and --entry)")
         if str(doc.get("side") or "buy").lower() not in ("buy", "long"):
             raise PlanError("%s is a %s: plans longs only" % (path, doc.get("side")))
-        if doc.get("status") != "triggered" and a.entry is None:
+        triggered = doc.get("status") == "triggered"
+        if not triggered and a.entry is None:
             raise PlanError("%s says %s is %s, not triggered: plan once it triggers, or give --entry PRICE to plan ahead"
                             % (path, doc.get("symbol"), doc.get("status") or "unknown"))
         orr = doc.get("opening_range") or {}
@@ -596,15 +681,18 @@ def gather(a):
         info = {"symbol": normalize_symbol(str(doc.get("symbol") or "")),
                 "entry": a.entry if a.entry is not None else doc.get("price"),
                 "setup": a.setup or doc.get("setup") or "orb", "date": a.date or doc.get("date"),
-                "entry_time": a.time or (doc.get("time") if a.entry is None else None),
-                "entry_bar": a.entry_bar if a.entry_bar is not None else (doc.get("bar_index") if a.entry is None else None),
+                "entry_time": a.time or (doc.get("time") if (triggered or a.entry is None) else None),
+                "entry_bar": (a.entry_bar if a.entry_bar is not None
+                              else (doc.get("bar_index") if (triggered or a.entry is None) else None)),
                 "interval": a.interval or doc.get("interval") or "5m",
                 "or_high": a.or_high if a.or_high is not None else orr.get("high"),
                 "or_low": a.or_low if a.or_low is not None else orr.get("low"),
                 "or_minutes": orr.get("minutes") or a.or_minutes,
                 "no_entries_before": doc.get("no_entries_before"),
                 "no_entries_after": doc.get("no_entries_after"),
-                "min_volume_x": mvx, "source": path}
+                "min_volume_x": mvx,
+                "tick_size": getattr(a, "tick_size", None) or doc.get("tick_size"),
+                "source": path}
         if not info["symbol"] or info["entry"] is None:
             raise PlanError("%s has no symbol or price" % path)
     if info["interval"] not in INTERVALS:
@@ -634,13 +722,16 @@ def build_plan(a, now_utc):
     atr = atr_n = None
     if stop_rule == "atr":
         chart = load_chart(info["symbol"], info["interval"], day, a.offline)
-        bars = session_bars(chart, day, info["interval"], info["entry_bar"], parse_now(a.now) if a.now else None)
+        bars = session_bars(chart, day, info["interval"], info["entry_bar"],
+                            parse_now(a.now) if a.now else None, cfg=cfg)
         if len(bars) < 3:
             raise PlanError("an atr stop needs at least 3 closed %s bars of %s on %s by the entry; found %d"
                             % (info["interval"], info["symbol"], day, len(bars)))
         atr, atr_n = atr_of(bars)
+    cfg_ticks = {normalize_symbol(str(tk)): tv for tk, tv in ((cfg.get("tick_sizes") or {}).items()) if tv}
+    eff_tick = info.get("tick_size") or cfg_ticks.get(info["symbol"])
     c = compute(info["entry"], stop_rule, stop_param, target_rule, target_param, info["or_high"], info["or_low"],
-                atr, atr_n)
+                atr, atr_n, tick_size=eff_tick)
     flat_by, flat_note = resolve_flat_by(day, a.flat_by, cfg, entry_time)
     orr = None
     if info["or_high"] is not None and info["or_low"] is not None:
@@ -662,6 +753,8 @@ def build_plan(a, now_utc):
             "tick_size": float(c["tick_size"]), "est_statutory_per_share": float(est_stat_per_share),
             "flat_by": flat_by, "stop_detail": c["stop_detail"],
             "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), "note": NOTE}
+    if stop_param is not None:
+        plan["stop_param"] = float(stop_param)
     if info.get("min_volume_x") is not None:
         mv = float(info["min_volume_x"])
         if mv <= 0:
@@ -775,6 +868,7 @@ def main(argv=None):
     p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="buy only")
     p.add_argument("--stop", help="or-mid (orb default), or-low, price:X, pct:X, atr:K")
     p.add_argument("--target", help="2R (default), 1R, 1.5R, price:X")
+    p.add_argument("--tick-size", type=float, help="override NSE monthly tick size (e.g. 0.05 or 0.10)")
     p.add_argument("--min-volume-x", type=float, help="carry trigger volume threshold into plan.json")
     p.add_argument("--flat-by", help="HH:MM IST (default: config flat_by, 15:15)")
     p.add_argument("--config", default="trader/config.json")

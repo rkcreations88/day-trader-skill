@@ -115,14 +115,26 @@ class NseRiskChecks(unittest.TestCase):
             res = check.check([reliance_order()], cfg(), now=at(ts))
             self.assertIn(want, reasons(res), ts)
 
-        res_vwap = check.check([reliance_order()], cfg(), now=at("2026-12-11 15:00"))
+        o_late = reliance_order()
+        o_late["plan"] = dict(o_late["plan"], entry_time="3:00 PM")
+        res_vwap = check.check([o_late], cfg(), now=at("2026-12-11 15:00"))
         self.assertEqual(verdicts(res_vwap), ["PASS"])
         self.assertIn("closing VWAP", " ".join(res_vwap["warnings"]))
         self.assertIn("within 15 minutes of your flat_by 15:15", " ".join(res_vwap["warnings"]))
 
         # flat_by blocks entries even when no_entries_after is set later than it
-        res_flat = check.check([reliance_order()], cfg(no_entries_after="15:25"), now=at("2026-12-11 15:16"))
+        res_flat = check.check([o_late], cfg(no_entries_after="15:25"), now=at("2026-12-11 15:16"))
         self.assertIn("at or past your flat_by 15:15", reasons(res_flat))
+
+        # 2026-01-15 Maharashtra Election holiday is blocked; 2026-02-01 Budget Sunday session is open
+        self.assertIn("Municipal Corporation Election", reasons(
+            check.check([reliance_order()], cfg(), now=at("2026-01-15 10:00"))))
+        self.assertEqual(verdicts(check.check([reliance_order()], cfg(), now=at("2026-02-01 10:00"))), ["PASS"])
+        # Config extra_holidays and special_sessions overrides work
+        self.assertIn("rain holiday", reasons(check.check(
+            [reliance_order()], cfg(extra_holidays={"2026-12-11": "rain holiday"}), now=at(NOW))))
+        self.assertEqual(verdicts(check.check(
+            [reliance_order()], cfg(special_sessions=["2026-12-12"]), now=at("2026-12-12 10:00"))), ["PASS"])
 
     def test_daily_loss_and_trade_count_limits(self):
         st = {"orders": [placed("TCS", max_loss=1000.0), placed("INFY", max_loss=1000.0),
@@ -333,6 +345,67 @@ class NseRiskChecks(unittest.TestCase):
         self.assertEqual(verdicts(res_exit), ["PASS"])
         self.assertEqual(res_exit["results"][0]["kind"], "exit")
         self.assertEqual(res_exit["results"][0]["entry_ref_from"], "stale price")
+
+    def test_stale_same_day_plan_entry_blocks_market_order_and_weekly_fno_tick_and_realized_loss(self):
+        # 1. Morning plan.entry (10:00 AM) cannot approve a live MARKET BUY at 14:30 IST without a fresh quote
+        o = reliance_order()
+        o["plan"] = dict(o["plan"], date=TODAY, entry_time="9:35 AM")
+        now_pm = at("2026-12-11 14:30")
+        res_stale = check.check([o], cfg(), prices={"RELIANCE": 1350.0},
+                                price_times={"RELIANCE": at("2026-12-11 10:00")}, now=now_pm)
+        self.assertEqual(verdicts(res_stale), ["BLOCK"])
+        self.assertIn("older than 15 minutes", reasons(res_stale))
+        # With a fresh 14:28 quote below stop (₹1,270 < ₹1,278), stale plan.entry does not mask stop breach
+        res_below = check.check([o], cfg(), prices={"RELIANCE": 1270.0},
+                                price_times={"RELIANCE": at("2026-12-11 14:28")}, now=now_pm)
+        self.assertEqual(verdicts(res_below), ["BLOCK"])
+        self.assertIn("must be below entry", reasons(res_below))
+
+        # 2. Kite Oct/Nov/Dec weekly low-strike options & NFO/BFO exchanges
+        for sym in ("IDEA26D178CE", "YESBANK26O0820PE", "SUZLON26N1265CE"):
+            res_w = check.check([reliance_order(tradingsymbol=sym)], cfg(), now=at(NOW))
+            self.assertEqual(verdicts(res_w), ["BLOCK"], sym)
+            self.assertIn("NSE F&O contract", reasons(res_w))
+        fno_nfo = {"variety": "regular", "exchange": "NFO", "tradingsymbol": "NIFTY26DEC25000CE",
+                   "transaction_type": "BUY", "quantity": 75, "product": "NRML", "order_type": "LIMIT",
+                   "price": 150.0, "validity": "DAY",
+                   "stop_loss": {"order_type": "SL", "trigger_price": 140.0, "price": 138.0},
+                   "take_profit": {"order_type": "LIMIT", "price": 175.0}}
+        self.assertEqual(verdicts(check.check([fno_nfo], cfg(allow_options=False), now=at(NOW))), ["BLOCK"])
+        res_nfo_ok = check.check([fno_nfo], cfg(allow_options=True, max_loss_per_trade_inr=2000), now=at(NOW))
+        self.assertEqual(verdicts(res_nfo_ok), ["PASS"], res_nfo_ok["results"][0]["reasons"])
+
+        # 3. Off-tick SL/LIMIT prices blocked; config tick_sizes override enforced
+        off_tick = reliance_order(order_type="LIMIT", price=1285.53)
+        self.assertIn("NSE tick multiple", reasons(check.check([off_tick], cfg(), now=at(NOW))))
+        pullback = {"variety": "regular", "exchange": "NSE", "tradingsymbol": "PULLBACK",
+                    "transaction_type": "BUY", "quantity": 10, "product": "MIS", "order_type": "LIMIT",
+                    "price": 985.05, "validity": "DAY",
+                    "stop_loss": {"order_type": "SL", "trigger_price": 975.05, "price": 974.0},
+                    "take_profit": {"order_type": "LIMIT", "price": 1005.05}}
+        self.assertIn("NSE tick multiple", reasons(
+            check.check([pullback], cfg(tick_sizes={"PULLBACK": 0.10}), now=at(NOW))))
+
+        # 4. Realized intraday loss from filled records gates Trade #2; cancelled entry frees slot
+        st_loss = {"orders": [
+            {"date": TODAY, "status": "placed", "fingerprint": "fp1", "index": 1, "symbol": "TCS",
+             "side": "BUY", "qty": 50, "kind": "entry", "max_loss": 400.0},
+            {"date": TODAY, "status": "filled", "symbol": "TCS", "side": "BUY", "qty": 50, "price": 4000.0},
+            {"date": TODAY, "status": "filled", "symbol": "TCS", "side": "SELL", "qty": 50, "price": 3920.0},
+        ]}
+        res_rl = check.check([reliance_order()], cfg(max_daily_loss_inr=3000), state=st_loss, now=at(NOW))
+        self.assertEqual(verdicts(res_rl), ["BLOCK"])
+        self.assertEqual(res_rl["today"]["loss_at_risk"], 4000.0)
+        self.assertIn("daily loss:", reasons(res_rl))
+
+        st_canc = {"orders": [
+            {"date": TODAY, "status": "placed", "fingerprint": "fp-rel", "index": 1, "symbol": "RELIANCE",
+             "side": "BUY", "qty": 40, "kind": "entry", "max_loss": 2900.0},
+            {"date": TODAY, "status": "cancelled", "fingerprint": "fp-rel", "index": 1, "symbol": "RELIANCE",
+             "side": "BUY"},
+        ]}
+        res_canc = check.check([reliance_order()], cfg(max_daily_loss_inr=3000), state=st_canc, now=at(NOW))
+        self.assertEqual(verdicts(res_canc), ["PASS"], res_canc["results"][0]["reasons"])
 
 
 if __name__ == "__main__":

@@ -137,15 +137,16 @@ class PaperAndLiveFlow(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("DO NOT call live Kite MCP order tools", text)
 
-        # Record simulated paper fill
+        # Record simulated paper fill (cash debits gross cost + Zerodha 2026 MIS buy-leg charges)
         code, text, _ = run(self.args("result", "--index", "1", "--status", "placed",
                                       "--filled-qty", "34", "--filled-price", "1285.50",
                                       "--portfolio", self.pf, now="2026-12-11 10:01"))
         self.assertEqual(code, 0)
         with open(self.pf, encoding="utf-8") as fh:
             pf = json.load(fh)
+        buy_ch = ticket.leg_charges("BUY", 1285.50, 34, "MIS", "NSE")["total"]
         self.assertEqual(pf["currency"], "INR")
-        self.assertEqual(pf["cash"], 56293.0)
+        self.assertEqual(pf["cash"], round(100000.0 - 34 * 1285.50 - buy_ch, 2))
         self.assertEqual(pf["positions"][0]["shares"], 34)
 
         # Flatten before 15:15 IST
@@ -159,10 +160,13 @@ class PaperAndLiveFlow(unittest.TestCase):
         self.assertEqual(run(self.args("result", "--index", "1", "--status", "placed",
                                        "--filled-qty", "34", "--filled-price", "1293.00",
                                        "--portfolio", self.pf, now="2026-12-11 15:16"))[0], 0)
+        sell_ch = ticket.leg_charges("SELL", 1293.00, 34, "MIS", "NSE")["total"]
+        rt_ch = size.indian_charges(1285.50, 1293.00, 34, "MIS", "NSE")["total"]
+        self.assertAlmostEqual(buy_ch + sell_ch, rt_ch, delta=0.02)
         with open(self.pf, encoding="utf-8") as fh:
             pf2 = json.load(fh)
         self.assertEqual(pf2["positions"], [])
-        self.assertEqual(pf2["cash"], 100255.0)
+        self.assertEqual(pf2["cash"], round(100000.0 + 34 * (1293.00 - 1285.50) - buy_ch - sell_ch, 2))
 
     def test_live_kite_mode_prints_place_order_json(self):
         with open(self.cfg, encoding="utf-8") as fh:
@@ -248,6 +252,7 @@ class PaperAndLiveFlow(unittest.TestCase):
     def test_risk_pass_bound_to_mode_config_freshness_window_plan_and_account(self):
         # 1. Changing plan.stop invalidates fingerprint (plan-only stop order)
         o_plan = dict(sample_order())
+        o_plan["plan"] = dict(o_plan["plan"], entry_time="2:55 PM")
         o_plan.pop("stop_loss", None)
         with open(self.orders, "w", encoding="utf-8") as fh:
             json.dump({"orders": [o_plan]}, fh)
@@ -281,6 +286,8 @@ class PaperAndLiveFlow(unittest.TestCase):
         self.assertIn("entry window closed", out_win)
 
         # Risk PASS older than 15 minutes rejected even inside entry window
+        with open(self.orders, "w", encoding="utf-8") as fh:
+            json.dump({"orders": [sample_order()]}, fh)
         self.assertEqual(self.run_risk(now="2026-12-11 10:00"), 0)
         rc_stale, out_stale, _ = run(self.args("show", "--index", "1", now="2026-12-11 10:20"))
         self.assertEqual(rc_stale, 1)
@@ -291,6 +298,33 @@ class PaperAndLiveFlow(unittest.TestCase):
         rc_pf, out_pf, _ = run(self.args("show", "--index", "1", now="2026-12-11 10:05"))
         self.assertEqual(rc_pf, 1)
         self.assertIn("portfolio state changed", out_pf)
+
+    def test_mis_sell_never_eats_cnc_lots_short_fills_work_and_cancelled_status_supported(self):
+        # 1. MIS sell with allow_short=False refuses when only CNC shares are held, leaving CNC intact
+        ticket.apply_fill(self.pf, {"budget": 100000, "allow_short": False}, "RELIANCE", "BUY", 20, 1280.0, TODAY, "CNC")
+        with self.assertRaises(ticket.TicketError) as cm:
+            ticket.apply_fill(self.pf, {"budget": 100000, "allow_short": False}, "RELIANCE", "SELL", 20, 1290.0, TODAY, "MIS")
+        self.assertIn("another product", str(cm.exception))
+        with open(self.pf, encoding="utf-8") as fh:
+            pf_intact = json.load(fh)
+        self.assertEqual([(l["product"], l["shares"]) for l in pf_intact["positions"][0]["lots"]], [("CNC", 20)])
+
+        # 2. With allow_short=True, MIS sell opens an MIS short without touching CNC, and MIS buy covers it
+        pf_short = ticket.apply_fill(self.pf, {"budget": 100000, "allow_short": True},
+                                     "RELIANCE", "SELL", 15, 1290.0, TODAY, "MIS")
+        self.assertEqual(sorted((l["product"], l["shares"]) for l in pf_short["positions"][0]["lots"]),
+                         [("CNC", 20), ("MIS", -15)])
+        pf_cov = ticket.apply_fill(self.pf, {"budget": 100000, "allow_short": True},
+                                   "RELIANCE", "BUY", 15, 1275.0, TODAY, "MIS")
+        self.assertEqual([(l["product"], l["shares"]) for l in pf_cov["positions"][0]["lots"]], [("CNC", 20)])
+
+        # 3. Placed order transitioned to cancelled via result --status cancelled
+        self.assertEqual(self.run_risk(now=NOW), 0)
+        self.assertEqual(run(self.args("approve", "--index", "1", "--reply", "yes"))[0], 0)
+        self.assertEqual(run(self.args("result", "--index", "1", "--status", "placed"))[0], 0)
+        self.assertEqual(run(self.args("result", "--index", "1", "--status", "cancelled"))[0], 0)
+        # Re-checking risk allows placing RELIANCE again because cancelled placement was released
+        self.assertEqual(self.run_risk(now="2026-12-11 10:02"), 0)
 
 
 if __name__ == "__main__":

@@ -214,6 +214,37 @@ class RulesAndCli(unittest.TestCase):
         rings3, _ = alerts.evaluate(rules, q, ms, st2, ist("2026-12-11 10:15"))
         self.assertEqual([r["id"] for r in rings3], ["rel-stop-rearm"])
 
+    def test_preopen_and_prior_day_quotes_do_not_disarm_rules_and_shared_calendar_matches(self):
+        rule = [{"id": "rel-stop", "symbol": "RELIANCE", "type": "stop", "price": 1278.0, "date": "2026-12-11"}]
+        q_yest = {"RELIANCE": {"symbol": "RELIANCE", "price": 1275.0, "prev_close": 1280.0,
+                               "time": "2026-12-10T10:00:00Z"}}
+        # Pre-open at 09:05 IST: neither rings nor disarms
+        t_pre = ist("2026-12-11 09:05")
+        rings_pre, st_pre = alerts.evaluate(rule, q_yest, alerts.market_status(t_pre), {}, t_pre)
+        self.assertEqual(rings_pre, [])
+        self.assertEqual(st_pre["rung"], {})
+
+        # Open at 09:20 IST but Yahoo still serving yesterday's regularMarketTime: still neither rings nor disarms
+        t_stale = ist("2026-12-11 09:20")
+        rings_stale, st_stale = alerts.evaluate(rule, q_yest, alerts.market_status(t_stale), st_pre, t_stale)
+        self.assertEqual(rings_stale, [])
+        self.assertEqual(st_stale["rung"], {})
+
+        # Current-session quote at 10:15 IST rings properly
+        q_today = {"RELIANCE": {"symbol": "RELIANCE", "price": 1276.0, "prev_close": 1275.0,
+                                "time": "2026-12-11T04:45:00Z"}}
+        t_live = ist("2026-12-11 10:15")
+        rings_live, _ = alerts.evaluate(rule, q_today, alerts.market_status(t_live), st_stale, t_live)
+        self.assertEqual([r["id"] for r in rings_live], ["rel-stop"])
+
+        # Shared NSE calendar across all 6 market-hours modules + 2026-01-15 holiday & 2026-02-01 Budget Sunday
+        self.assertFalse(alerts.market_status(ist("2026-01-15 10:00"))["open"])
+        self.assertTrue(alerts.market_status(ist("2026-02-01 10:00"))["open"])
+        for folder, mod_name in (("trader-scanner", "scan"), ("trader-entry", "entry"), ("trader-exit", "exit"),
+                                 ("trader-risk", "check"), ("trader-broker", "ticket")):
+            m = load(folder, mod_name)
+            self.assertEqual(m.NSE_HOLIDAYS, alerts.NSE_HOLIDAYS, mod_name)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -98,17 +98,24 @@ KITE_FIELDS = (
 )
 PLAN_RISK_FIELDS = ("entry", "stop", "target")
 EXCHANGES = {"NSE", "BSE"}
+FNO_EXCHANGES = {"NFO", "BFO"}
 PRODUCTS = {"MIS", "CNC", "NRML"}
 ORDER_TYPES = {"MARKET", "LIMIT", "SL", "SL-M"}
 VALIDITIES = {"DAY", "IOC", "TTL"}
 VARIETIES = {"regular", "amo", "iceberg", "auction"}
 
-NSE_FNO_RE = re.compile(r"^[A-Z0-9&-]{2,15}\d{2}(?:[A-Z]{3}|\d{3,4})\d*(?:CE|PE|FUT)$")
+NSE_FNO_RE = re.compile(
+    r"^[A-Z0-9&-]{1,20}\d{2}"
+    r"(?:(?:JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)(?:FUT|\d+(?:\.\d+)?(?:CE|PE))"
+    r"|[1-9OND](?:0[1-9]|[12]\d|3[01])\d+(?:\.\d+)?(?:CE|PE))$"
+)
 NSE_SYMBOL_RE = re.compile(r"^[A-Z0-9][A-Z0-9&-]{0,19}$")
 HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
+CLOCK_RE = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*([AaPp][Mm])?\s*$")
 PAISA_EPS = 0.005
 FRESH_MINUTES = 15
 IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
+TICK_BANDS = ((1000.0, 0.05), (5000.0, 0.10), (10000.0, 0.50), (20000.0, 1.00), (None, 5.00))
 
 REF_WORDS = {
     "plan": "the plan's entry",
@@ -118,7 +125,8 @@ REF_WORDS = {
     "stale price": "an old price",
 }
 
-NSE_HOLIDAYS = {
+_FALLBACK_HOLIDAYS = {
+    "2026-01-15": "Municipal Corporation Election - Maharashtra",
     "2026-01-26": "Republic Day",
     "2026-03-03": "Holi",
     "2026-03-26": "Shri Ram Navami",
@@ -148,7 +156,26 @@ NSE_HOLIDAYS = {
     "2027-10-29": "Diwali Laxmi Pujan (Muhurat session only)",
     "2027-11-15": "Prakash Gurpurb Sri Guru Nanak Dev (provisional)",
 }
-CALENDAR_YEARS = (2026, 2027)
+_FALLBACK_SPECIAL_SESSIONS = {
+    "2026-02-01": {"name": "Union Budget special live session", "open": "09:15", "close": "15:30"},
+}
+
+
+def _load_nse_calendar():
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "nse_calendar.json")
+    try:
+        with open(p, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        return (
+            tuple(doc.get("years") or (2026, 2027)),
+            dict(doc.get("holidays") or _FALLBACK_HOLIDAYS),
+            dict(doc.get("special_sessions") or _FALLBACK_SPECIAL_SESSIONS),
+        )
+    except (OSError, ValueError, TypeError):
+        return (2026, 2027), dict(_FALLBACK_HOLIDAYS), dict(_FALLBACK_SPECIAL_SESSIONS)
+
+
+CALENDAR_YEARS, NSE_HOLIDAYS, NSE_SPECIAL_SESSIONS = _load_nse_calendar()
 OPEN = datetime.time(9, 15)
 CLOSE = datetime.time(15, 30)
 VWAP_START = datetime.time(15, 0)
@@ -198,13 +225,57 @@ def parse_utc(text):
     return dt
 
 
-def trading_day(d):
+def _cfg_holidays(cfg):
+    raw = (cfg or {}).get("extra_holidays")
+    if isinstance(raw, dict):
+        return {str(k).strip(): str(v or "custom holiday") for k, v in raw.items() if str(k).strip()}
+    if isinstance(raw, list):
+        return {str(x).strip(): "custom holiday" for x in raw if str(x).strip()}
+    return {}
+
+
+def _cfg_special_sessions(cfg):
+    out = dict(NSE_SPECIAL_SESSIONS)
+    raw = (cfg or {}).get("special_sessions")
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if str(k).strip():
+                out[str(k).strip()] = v if isinstance(v, dict) else {"name": str(v or "special session")}
+    elif isinstance(raw, list):
+        for x in raw:
+            if str(x).strip():
+                out[str(x).strip()] = {"name": "special session"}
+    return out
+
+
+def trading_day(d, cfg=None):
+    iso_d = d.isoformat()
+    specials = _cfg_special_sessions(cfg)
+    if iso_d in specials:
+        sp = specials[iso_d]
+        return True, (sp.get("name") or "") if isinstance(sp, dict) else str(sp)
+    extra = _cfg_holidays(cfg)
+    if iso_d in extra:
+        return False, "NSE holiday: " + extra[iso_d]
     if d.weekday() >= 5:
         return False, "weekend"
-    name = NSE_HOLIDAYS.get(d.isoformat())
+    name = NSE_HOLIDAYS.get(iso_d)
     if name:
         return False, "NSE holiday: " + name
     return True, ""
+
+
+def session_hours(d, cfg=None):
+    ok, _ = trading_day(d, cfg)
+    if not ok:
+        return None
+    sp = _cfg_special_sessions(cfg).get(d.isoformat())
+    if isinstance(sp, dict) and sp.get("open") and sp.get("close"):
+        o_t = hhmm(sp["open"], "special_sessions.open")
+        c_t = hhmm(sp["close"], "special_sessions.close")
+        if o_t and c_t:
+            return o_t, c_t
+    return OPEN, CLOSE
 
 
 def hhmm(value, key):
@@ -227,13 +298,15 @@ def window_check(now_ist, c):
     if d.year not in CALENDAR_YEARS:
         warns.append("the NSE holiday list covers %s only: check nseindia.com for %s"
                      % (" and ".join(map(str, CALENDAR_YEARS)), d.isoformat()))
-    ok, why = trading_day(d)
+    ok, why = trading_day(d, c)
     stamp = now_ist.strftime("%a %Y-%m-%d %H:%M")
     if not ok:
         return ["window: NSE is closed today (%s, %s IST)" % (why, stamp)], warns
-    if t < OPEN or now_ist.time() >= CLOSE:
+    sess = session_hours(d, c) or (OPEN, CLOSE)
+    open_t, close_t = sess
+    if t < open_t or now_ist.time() >= close_t:
         return ["window: NSE is closed (%s IST; regular session is %s to %s)"
-                % (stamp, OPEN.strftime("%H:%M"), CLOSE.strftime("%H:%M"))], warns
+                % (stamp, open_t.strftime("%H:%M"), close_t.strftime("%H:%M"))], warns
     if before is not None and t < before:
         return ["window: no new entries before %s IST (it is %s)" % (before.strftime("%H:%M"),
                                                                      t.strftime("%H:%M"))], warns
@@ -259,11 +332,47 @@ def window_check(now_ist, c):
 
 def normalize_symbol(sym):
     s = (sym or "").strip().upper()
-    if s.startswith("NSE:"):
-        s = s[4:]
+    for pfx in ("NSE:", "BSE:", "NFO:", "BFO:"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
     if s.endswith(".NS") or s.endswith(".BO"):
         s = s[:-3]
     return s
+
+
+def tick_for(price):
+    """NSE tick size: ₹0.01 under ₹250, then ₹0.05 / 0.10 / 0.50 / 1 / 5 by price band."""
+    p = float(price)
+    if p < 250.0:
+        return 0.01
+    for upto, tick in TICK_BANDS:
+        if upto is None or p <= upto:
+            return tick
+
+
+def _on_tick(price, step):
+    if step is None or step <= 0:
+        return True
+    units = round(float(price) / float(step))
+    return abs(float(price) - round(units * float(step), 4)) <= 1e-6
+
+
+def _parse_plan_clock_ist(day, text):
+    if not text:
+        return None
+    m = CLOCK_RE.match(str(text).strip())
+    if not m:
+        return None
+    h, mi = int(m.group(1)), int(m.group(2))
+    ap = (m.group(3) or "").upper()
+    if ap:
+        if not 1 <= h <= 12:
+            return None
+        h = h % 12 + (12 if ap == "PM" else 0)
+    if h > 23 or mi > 59:
+        return None
+    return datetime.datetime.combine(day, datetime.time(h, mi))
 
 
 def read_json(path, what, required=True):
@@ -333,6 +442,14 @@ def _norm_cfg_snapshot(cfg):
             out[k] = round(f, 4) if f is not None else v
         else:
             out[k] = None
+    if c.get("extra_holidays"):
+        out["extra_holidays"] = sorted(_cfg_holidays(c).items())
+    if c.get("special_sessions"):
+        sp = _cfg_special_sessions(c)
+        out["special_sessions"] = sorted((k, sp[k]) for k in sp if k not in NSE_SPECIAL_SESSIONS)
+    if isinstance(c.get("tick_sizes"), dict) and c["tick_sizes"]:
+        out["tick_sizes"] = {normalize_symbol(str(k)): round(float(_f(v)), 4)
+                             for k, v in sorted(c["tick_sizes"].items()) if _f(v) and _f(v) > 0}
     return out
 
 
@@ -368,7 +485,7 @@ def portfolio_fingerprint(portfolio, default_exch="NSE"):
 def executions_fingerprint(state, today):
     rows = []
     for rec in (state or {}).get("orders", []) or []:
-        if rec.get("status") in ("placed", "filled") and rec_day(rec) == today:
+        if rec.get("status") in ("placed", "filled", "cancelled") and rec_day(rec) == today:
             rows.append((
                 str(rec.get("status") or ""),
                 normalize_symbol(str(rec.get("symbol") or rec.get("tradingsymbol") or "")),
@@ -540,11 +657,98 @@ def rec_is_entry(rec):
 
 
 def placed_today(state, today):
+    recs = [r for r in ((state or {}).get("orders") or []) if rec_day(r) == today]
+    cancelled_keys = set()
+    for r in recs:
+        if r.get("status") == "cancelled":
+            cancelled_keys.add((r.get("fingerprint"), r.get("index")))
+            if r.get("fingerprint"):
+                cancelled_keys.add((r.get("fingerprint"), None))
     out = []
-    for rec in (state or {}).get("orders", []):
-        if rec.get("status") == "placed" and rec_day(rec) == today:
-            out.append(rec)
+    for r in recs:
+        if r.get("status") == "placed":
+            if (r.get("fingerprint"), r.get("index")) in cancelled_keys:
+                continue
+            if r.get("fingerprint") and (r.get("fingerprint"), None) in cancelled_keys and r.get("index") is None:
+                continue
+            out.append(r)
     return out
+
+
+def _daily_loss_summary(state, today, entries_today, default_exch="NSE", default_prod="MIS"):
+    """Compute today's risk usage = remaining planned risk on open intraday entries + net realized intraday loss."""
+    warns = []
+    fills = [r for r in ((state or {}).get("orders") or [])
+             if r.get("status") == "filled" and rec_day(r) == today]
+    open_lots = {}
+    filled_entry_qty = {}
+    realized_pnl = 0.0
+    for f in fills:
+        sym = normalize_symbol(str(f.get("symbol") or f.get("tradingsymbol") or ""))
+        side = str(f.get("side") or f.get("transaction_type") or "").strip().upper()
+        ex = str(f.get("exchange") or default_exch or "NSE").strip().upper()
+        pr = str(f.get("product") or default_prod or "MIS").strip().upper()
+        q = _f(f.get("qty") if f.get("qty") is not None else f.get("quantity")) or 0.0
+        px = _f(f.get("price")) or 0.0
+        ch = _f(f.get("charges")) or 0.0
+        realized_pnl -= ch
+        if not sym or q <= 0 or px <= 0 or side not in ("BUY", "SELL"):
+            continue
+        key = (ex, sym, pr)
+        lots = open_lots.setdefault(key, [])
+        rem = q
+        if side == "BUY":
+            while rem > 1e-9 and lots and lots[0][0] < -1e-9:
+                take = min(rem, -lots[0][0])
+                realized_pnl += (lots[0][1] - px) * take
+                lots[0][0] += take
+                rem -= take
+                if abs(lots[0][0]) <= 1e-9:
+                    lots.pop(0)
+            if rem > 1e-9:
+                lots.append([rem, px])
+                filled_entry_qty[key] = filled_entry_qty.get(key, 0.0) + rem
+        else:
+            while rem > 1e-9 and lots and lots[0][0] > 1e-9:
+                take = min(rem, lots[0][0])
+                realized_pnl += (px - lots[0][1]) * take
+                lots[0][0] -= take
+                rem -= take
+                if abs(lots[0][0]) <= 1e-9:
+                    lots.pop(0)
+            if rem > 1e-9:
+                lots.append([-rem, px])
+                filled_entry_qty[key] = filled_entry_qty.get(key, 0.0) + rem
+
+    # Match placed entries against intraday open vs closed fills per symbol
+    fills_by_sym = {}
+    open_by_sym = {}
+    for (ex, sym, pr), tot_q in filled_entry_qty.items():
+        fills_by_sym[sym] = fills_by_sym.get(sym, 0.0) + tot_q
+    for (ex, sym, pr), lots in open_lots.items():
+        open_by_sym[sym] = open_by_sym.get(sym, 0.0) + sum(abs(l[0]) for l in lots)
+
+    open_risk = 0.0
+    for r in entries_today:
+        sym = normalize_symbol(str(r.get("symbol") or r.get("tradingsymbol") or ""))
+        ml = _f(r.get("max_loss"))
+        if sym in fills_by_sym:
+            tot_f = fills_by_sym[sym]
+            rem_f = open_by_sym.get(sym, 0.0)
+            frac = min(1.0, max(0.0, rem_f / tot_f)) if tot_f > 1e-9 else 0.0
+            if ml is not None:
+                open_risk += ml * frac
+            elif frac > 1e-9:
+                warns.append("an entry placed today (%s %s) has no max loss in the log; not counted in daily loss"
+                             % (r.get("side"), r.get("symbol")))
+        else:
+            if ml is None:
+                warns.append("an entry placed today (%s %s) has no max loss in the log; not counted in daily loss"
+                             % (r.get("side"), r.get("symbol")))
+            else:
+                open_risk += ml
+    realized_loss = max(0.0, -realized_pnl)
+    return round(open_risk + realized_loss, 2), round(realized_pnl, 2), warns
 
 
 # ---------------------------------------------------------------- the check
@@ -562,14 +766,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     done_today = placed_today(state, today)
     count_today = len(done_today)
     entries_today = [r for r in done_today if rec_is_entry(r)]
-    loss_today = 0.0
-    for r in entries_today:
-        ml = _f(r.get("max_loss"))
-        if ml is None:
-            top_warn.append("an entry placed today (%s %s) has no max loss in the log; not counted in daily loss"
-                            % (r.get("side"), r.get("symbol")))
-        else:
-            loss_today += ml
+    loss_today, realized_pnl_today, loss_warns = _daily_loss_summary(
+        state, today, entries_today, str(c.get("exchange") or "NSE"), str(c.get("product") or "MIS"))
+    top_warn.extend(loss_warns)
     placed_keys = {(normalize_symbol(str(r.get("symbol") or r.get("tradingsymbol") or "")),
                     str(r.get("side") or r.get("transaction_type") or "").upper()) for r in done_today}
     win_reasons, win_warns = window_check(now_ist, c)
@@ -608,6 +807,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         tp_leg = o.get("take_profit") if isinstance(o.get("take_profit"), dict) else {}
         value = None
 
+        is_fno = bool(sym and NSE_FNO_RE.match(sym))
         # format
         if not sym:
             reasons.append("format: no tradingsymbol")
@@ -617,7 +817,13 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             reasons.append("format: quantity must be a positive integer, got %r" % qty_raw)
         elif abs(q - round(q)) > 1e-9:
             reasons.append("format: NSE cash equities trade in whole shares only, got quantity %r" % qty_raw)
-        if exch not in EXCHANGES:
+        if exch in FNO_EXCHANGES:
+            if not c.get("allow_options"):
+                reasons.append('asset: exchange %s is for F&O derivatives; derivatives are off ("allow_options": false)'
+                               % exch)
+            elif sym and not is_fno:
+                reasons.append("format: %s is a cash equity; use NSE or BSE instead of %s" % (sym, exch))
+        elif exch not in EXCHANGES:
             reasons.append("format: exchange must be NSE or BSE, got %r" % exch)
         if prod not in PRODUCTS:
             reasons.append("format: product must be MIS, CNC or NRML, got %r" % prod)
@@ -635,10 +841,13 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             reasons.append("format: a %s order needs a positive trigger_price" % otype)
 
         # asset: block NSE F&O contracts unless allow_options is true
-        if sym and NSE_FNO_RE.match(sym):
+        if is_fno:
             if not c.get("allow_options"):
                 reasons.append('asset: %s is an NSE F&O contract; derivatives are off ("allow_options": false)' % sym)
             else:
+                if exch in EXCHANGES:
+                    reasons.append("format: F&O contract %s must use exchange NFO or BFO on Kite, got %r"
+                                   % (sym, exch))
                 warns.append("NSE F&O derivative order: ~91%% of individual F&O traders lose money (SEBI study)")
         elif sym and not NSE_SYMBOL_RE.match(sym):
             reasons.append("asset: %s does not look like an NSE equity symbol" % sym)
@@ -654,12 +863,47 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             exiting = q <= held_short + 1e-9
         kind = "exit" if exiting else "entry"
 
-        # reference price (never use a stale quote or prior-day plan to approve a new MARKET entry)
+        # reference price (never use a stale quote or stale/prior-day plan to approve a new MARKET entry)
         plan_entry_raw = _f(plan.get("entry"))
         plan_date = str(plan.get("date")).strip() if plan.get("date") else None
         plan_stale = bool(plan_date and plan_date != today)
-        plan_entry = None if (plan_stale and kind == "entry") else plan_entry_raw
+        plan_time_stale = False
+        if kind == "entry" and otype == "MARKET" and plan_entry_raw is not None:
+            if plan.get("entry_time"):
+                et_dt = _parse_plan_clock_ist(now_ist.date(), plan.get("entry_time"))
+                age_et = (now_ist - et_dt).total_seconds() if et_dt else None
+                plan_time_stale = (age_et is None) or not (-60 <= age_et <= FRESH_MINUTES * 60)
+            elif sym in prices and fresh(sym) is None:
+                plan_time_stale = True
+        plan_entry = None if ((plan_stale or plan_time_stale) and kind == "entry") else plan_entry_raw
         live = fresh(sym)
+
+        # NSE cash tick-size validation on order and exit legs
+        if not is_fno and exch == "NSE":
+            cfg_ticks = {normalize_symbol(str(tk)): _f(tv)
+                         for tk, tv in ((c.get("tick_sizes") or {}).items()) if _f(tv) and _f(tv) > 0}
+            explicit_tick = _f(o.get("tick_size")) or cfg_ticks.get(sym) or _f(plan.get("tick_size"))
+            tick_ref = _f(o.get("price")) or _f(o.get("trigger_price")) or plan_entry_raw or live
+            tick_step = explicit_tick or (tick_for(tick_ref) if tick_ref and tick_ref > 0 else None)
+            if tick_step:
+                tick_checks = []
+                if otype in ("LIMIT", "SL") and _f(o.get("price")) and _f(o.get("price")) > 0:
+                    tick_checks.append(("order price", _f(o.get("price"))))
+                if otype in ("SL", "SL-M") and _f(o.get("trigger_price")) and _f(o.get("trigger_price")) > 0:
+                    tick_checks.append(("order trigger_price", _f(o.get("trigger_price"))))
+                if _f(sl_leg.get("trigger_price")) and _f(sl_leg.get("trigger_price")) > 0:
+                    tick_checks.append(("stop_loss trigger_price", _f(sl_leg.get("trigger_price"))))
+                if str(sl_leg.get("order_type") or "SL").strip().upper() == "SL" \
+                        and _f(sl_leg.get("price")) and _f(sl_leg.get("price")) > 0:
+                    tick_checks.append(("stop_loss price", _f(sl_leg.get("price"))))
+                if _f(tp_leg.get("price")) and _f(tp_leg.get("price")) > 0:
+                    tick_checks.append(("take_profit price", _f(tp_leg.get("price"))))
+                for lbl_t, px_t in tick_checks:
+                    if not _on_tick(px_t, tick_step):
+                        reasons.append("format: %s %.4g is not a valid \u20b9%.2f NSE tick multiple "
+                                       "(set tick_sizes in config if NSE's monthly tick differs)"
+                                       % (lbl_t, px_t, tick_step))
+
         ref, ref_from = None, None
         if otype in ("LIMIT", "SL"):
             ref, ref_from = _f(o.get("price")), "limit"
@@ -682,7 +926,11 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             value = round(q * ref, 2)
 
         if kind == "entry" and value is None and q:
-            if sym in prices and live is None:
+            if plan_time_stale and plan.get("entry_time"):
+                later.append("price: plan entry at %s IST is older than %d minutes and there is no fresh quote "
+                             "for %s; refresh quotes (alerts.py quote %s --write) or use a LIMIT order"
+                             % (plan.get("entry_time"), FRESH_MINUTES, sym, sym))
+            elif sym in prices and live is None:
                 later.append("price: %s quote in trader/prices.json is stale (>%d min old or undated); "
                              "refresh quotes (alerts.py quote %s --write) or use a LIMIT order"
                              % (sym, FRESH_MINUTES, sym))
@@ -907,7 +1155,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         "warnings": top_warn,
         "cash_after": round(acct["cash"], 2),
         "today": {"orders_placed": count_today, "entries_placed": len(entries_today),
-                  "loss_at_risk": round(loss_today, 2)},
+                  "loss_at_risk": round(loss_today, 2), "realized_pnl": realized_pnl_today},
     }
 
 

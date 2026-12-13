@@ -68,8 +68,12 @@ quote files instead of the network.
   (falls back to `query1` on 429/5xx). Free, delayed and unofficial: for
   alerts and sizing checks only, never for timing fills.
 - Regular NSE session: **09:15 to 15:30 IST** (UTC+05:30 fixed, no DST).
-- Official 2026 NSE equity trading holidays and provisional 2027 lunar dates
-  are built in (verify 2027 lunar dates against NSE's annual circular).
+- Shared NSE calendar (`trader-risk/nse_calendar.json`): official 2026 NSE
+  equity trading holidays (incl. `2026-01-15` Maharashtra Election), special
+  live sessions (such as Union Budget Sunday `2026-02-01`), provisional 2027
+  lunar dates, and optional `extra_holidays` / `special_sessions` overrides in
+  `trader/config.json`. Price and `%` alerts require a current-session quote
+  timestamp so pre-open or prior-day quotes never disarm today's rules.
 - Diwali Laxmi Pujan is treated as closed for regular day trading (Muhurat
   Trading is a 1-hour evening special session).
 

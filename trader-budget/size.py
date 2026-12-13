@@ -129,8 +129,10 @@ def utc_iso(now_utc=None):
 
 def normalize_symbol(sym):
     s = (sym or "").strip().upper()
-    if s.startswith("NSE:"):
-        s = s[4:]
+    for pfx in ("NSE:", "BSE:", "NFO:", "BFO:"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
     if s.endswith(".NS") or s.endswith(".BO"):
         s = s[:-3]
     return s
@@ -345,10 +347,36 @@ def sl_limit_price(stop_trigger, tick=None):
     return lim if lim < stop_trigger else round(stop_trigger - t, 2)
 
 
+def _portfolio_equity(portfolio, prices=None):
+    """Return (cash, values_by_symbol, total_equity) using the same valuation rule as trader-risk/check.py."""
+    if not isinstance(portfolio, dict) or _f(portfolio.get("cash")) is None:
+        return None, {}, None
+    pf_cash = float(_f(portfolio["cash"]))
+    shares, values = {}, {}
+    pmap = prices or {}
+    for p in portfolio.get("positions", []) or []:
+        t = normalize_symbol(str(p.get("tradingsymbol") or p.get("ticker") or p.get("symbol") or ""))
+        if not t:
+            continue
+        lots = p.get("lots") or []
+        lot_sum = sum(_f(l.get("shares")) or 0.0 for l in lots)
+        n = _f(p.get("shares", p.get("qty", p.get("quantity"))))
+        if n is None:
+            n = lot_sum
+        shares[t] = shares.get(t, 0.0) + n
+        if pmap.get(t):
+            values[t] = shares[t] * float(pmap[t])
+        else:
+            basis = sum(_f(l.get("cost")) or 0.0 for l in lots)
+            values[t] = values.get(t, 0.0) + basis
+    return pf_cash, values, round(pf_cash + sum(values.values()), 2)
+
+
 # ---------------------------------------------------------------- plan mode (default)
 
-def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None):
-    """Pure function: one NSE plan + rules -> sizing dict including exact Indian charges."""
+def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None,
+               portfolio=None, prices=None, tick_size=None):
+    """Pure function: one NSE/BSE plan + rules -> sizing dict including exact Indian charges."""
     c = dict(DEFAULTS)
     c.update(cfg or {})
     if not isinstance(plan, dict):
@@ -370,14 +398,27 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     if sym in blocked:
         raise SizeError("%s is on your blocked list" % sym)
 
+    exchange = str(plan.get("exchange") or c.get("exchange") or "NSE").strip().upper()
+    if exchange not in ("NSE", "BSE"):
+        raise SizeError("exchange must be NSE or BSE, got %r" % exchange)
+
+    budget_override = budget
     budget = float(budget if budget is not None else (c.get("budget") or 0))
+    pf_cash, pf_values, pf_total = _portfolio_equity(portfolio, prices)
+    if budget <= 0 and pf_total is not None and pf_total > 0:
+        budget = pf_total
     if budget <= 0:
         raise SizeError('no budget: pass --budget or set "budget" in trader/config.json')
     buf_pct = float(c.get("cash_buffer_pct") or 0)
     if not 0 <= buf_pct < 100:
         raise SizeError("cash_buffer_pct must be between 0 and 100")
 
-    tick = tick_for(entry_plan)
+    cfg_ticks = {normalize_symbol(str(tk)): _f(tv)
+                 for tk, tv in ((c.get("tick_sizes") or {}).items()) if _f(tv) and _f(tv) > 0}
+    tick = _f(tick_size) or cfg_ticks.get(sym) or _f(plan.get("tick_size")) or tick_for(entry_plan)
+    if tick <= 0:
+        raise SizeError("tick_size must be above 0")
+    tick = round(float(tick), 4)
     if limit is not None:
         ref, ref_from = round_tick(limit, tick), "limit"
     elif price is not None and round_paise(price) > round_paise(entry_plan):
@@ -398,12 +439,27 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     risk = risk_p / 100.0
     worst_risk = worst_risk_p / 100.0
 
-    cash_buffer = round(budget * buf_pct / 100.0, 2)
-    available = budget - cash_buffer
-    cash_note = "budget %s minus %s cash buffer" % (money(budget), money(cash_buffer))
-    if cash is not None and cash - cash_buffer < available - 0.005:
-        available = cash - cash_buffer
-        cash_note = "cash %s in trader/portfolio.json minus %s buffer" % (money(cash), money(cash_buffer))
+    held_value = pf_values.get(sym, 0.0)
+    if pf_total is not None:
+        equity_base = min(budget, pf_total) if budget_override is not None else pf_total
+        cash_buffer = round(pf_total * buf_pct / 100.0, 2)
+        available = pf_cash - cash_buffer
+        cash_note = ("cash %s in trader/portfolio.json minus %s (%s%% of %s account)"
+                     % (money(pf_cash), money(cash_buffer), _num(buf_pct), money(pf_total)))
+        if budget_override is not None:
+            b_buf = round(budget * buf_pct / 100.0, 2)
+            if budget - b_buf < available - 0.005:
+                cash_buffer = b_buf
+                available = budget - b_buf
+                cash_note = "budget %s minus %s cash buffer" % (money(budget), money(cash_buffer))
+    else:
+        equity_base = budget
+        cash_buffer = round(budget * buf_pct / 100.0, 2)
+        available = budget - cash_buffer
+        cash_note = "budget %s minus %s cash buffer" % (money(budget), money(cash_buffer))
+        if cash is not None and cash - cash_buffer < available - 0.005:
+            available = cash - cash_buffer
+            cash_note = "cash %s in trader/portfolio.json minus %s buffer" % (money(cash), money(cash_buffer))
     available = max(round(available, 2), 0.0)
 
     limits = []
@@ -414,9 +470,14 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
                        "how": "%s max loss / %s SL-limit risk a share" % (money(max_loss), money(worst_risk))})
     cap_pct = _f(c.get("max_position_pct"))
     if cap_pct:
-        cap = round(budget * cap_pct / 100.0, 2)
+        gross_cap = round(equity_base * cap_pct / 100.0, 2)
+        cap = max(round(gross_cap - held_value, 2), 0.0)
+        cap_how = (("%s%% of %s minus %s held = %s / %s"
+                    % (_num(cap_pct), money(equity_base), money(held_value), money(cap), money(ref)))
+                   if held_value > 0.005
+                   else ("%s%% of %s = %s / %s" % (_num(cap_pct), money(equity_base), money(cap), money(ref))))
         limits.append({"name": "position cap", "inr": cap, "per": ref, "shares": shares_for(cap, ref),
-                       "how": "%s%% of %s = %s / %s" % (_num(cap_pct), money(budget), money(cap), money(ref))})
+                       "how": cap_how})
     max_order = _f(c.get("max_order_inr"))
     if max_order:
         limits.append({"name": "max order", "inr": max_order, "per": ref, "shares": shares_for(max_order, ref),
@@ -434,9 +495,9 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     gross_gain = round(qty * reward_p / 100.0, 2)
     product = str(plan.get("product") or c.get("product") or "MIS").upper()
 
-    charges_at_stop = indian_charges(ref, sl_lim, qty, product) if qty > 0 else None
-    charges_at_target = indian_charges(ref, target, qty, product) if qty > 0 else None
-    charges_flat = indian_charges(ref, ref, qty, product) if qty > 0 else None
+    charges_at_stop = indian_charges(ref, sl_lim, qty, product, exchange) if qty > 0 else None
+    charges_at_target = indian_charges(ref, target, qty, product, exchange) if qty > 0 else None
+    charges_flat = indian_charges(ref, ref, qty, product, exchange) if qty > 0 else None
     net_max_loss = round(loss + charges_at_stop["total"], 2) if charges_at_stop else 0.0
     net_target_profit = round(gross_gain - charges_at_target["total"], 2) if charges_at_target else 0.0
     net_rr = round(net_target_profit / net_max_loss, 2) if net_max_loss > 0 else 0.0
@@ -459,7 +520,7 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         refusal = ("%d share%s of %s is %s, under your %s minimum order. No order."
                    % (qty, "" if qty == 1 else "s", sym, money(cost), money(c["min_order_inr"])))
     return {
-        "exchange": "NSE", "product": product,
+        "exchange": exchange, "product": product,
         "symbol": sym, "side": "BUY", "setup": plan.get("setup", ""), "date": plan.get("date"),
         "entry_time": plan.get("entry_time", ""), "entry_plan": round_tick(entry_plan, tick), "tick_size": tick,
         "entry": ref, "entry_from": ref_from, "stop": stop, "stop_limit": sl_lim, "target": target,
@@ -469,7 +530,7 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         "charges_at_stop": charges_at_stop, "charges_at_target": charges_at_target, "charges_flat": charges_flat,
         "breakeven": charges_flat["breakeven"] if charges_flat else ref,
         "stop_label": plan.get("stop_label", ""), "target_label": plan.get("target_label", ""),
-        "budget": budget, "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer, "cash_available": available,
+        "budget": equity_base, "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer, "cash_available": available,
         "max_loss_per_trade_inr": max_loss, "limits": limits, "qty": qty, "bound_by": bound[0],
         "cost": cost, "trigger_max_loss": trigger_loss, "max_loss": loss,
         "flat_by": plan.get("flat_by") or c.get("flat_by"),
@@ -482,11 +543,12 @@ def kite_order(s):
     if s["refusal"] or s["qty"] <= 0:
         return None
     qty = int(s["qty"])
+    exch = str(s.get("exchange") or "NSE").strip().upper()
     sl_lim = s.get("stop_limit") or sl_limit_price(s["stop"], s.get("tick_size"))
     w_risk = s.get("worst_risk_per_share") or s["risk_per_share"]
     o = {
         "variety": "regular",
-        "exchange": "NSE",
+        "exchange": exch,
         "tradingsymbol": s["symbol"],
         "transaction_type": "BUY",
         "quantity": qty,
@@ -497,15 +559,15 @@ def kite_order(s):
     if s["order_type"] == "LIMIT":
         o["price"] = s["entry"]
     setup = SETUP_WORDS.get(s["setup"], s["setup"] or "day trade")
-    why = ("%s on NSE:%s: %d shares (%s), bound by your %s (%d x %s = %s gross, %s net incl. charges at SL limit)"
-           % (setup, s["symbol"], qty, s["product"],
+    why = ("%s on %s:%s: %d shares (%s), bound by your %s (%d x %s = %s gross, %s net incl. charges at SL limit)"
+           % (setup, exch, s["symbol"], qty, s["product"],
               {"max loss": "%s max loss per trade" % money(s["max_loss_per_trade_inr"] or 0),
                "position cap": "position cap", "max order": "max order",
                "cash": "cash after buffer"}[s["bound_by"]],
               qty, money(w_risk), money(s["max_loss"]), money(s["net_max_loss"])))
     o["stop_loss"] = {
         "variety": "regular",
-        "exchange": "NSE",
+        "exchange": exch,
         "tradingsymbol": s["symbol"],
         "transaction_type": "SELL",
         "quantity": qty,
@@ -517,7 +579,7 @@ def kite_order(s):
     }
     o["take_profit"] = {
         "variety": "regular",
-        "exchange": "NSE",
+        "exchange": exch,
         "tradingsymbol": s["symbol"],
         "transaction_type": "SELL",
         "quantity": qty,
@@ -530,6 +592,7 @@ def kite_order(s):
     o["why"] = why
     o["plan"] = {
         "entry": s["entry"], "stop": s["stop"], "stop_limit": sl_lim, "target": s["target"],
+        "tick_size": s["tick_size"],
         "risk_per_share": s["risk_per_share"], "worst_risk_per_share": w_risk,
         "max_loss": s["max_loss"], "net_max_loss": s["net_max_loss"],
         "net_reward_risk": s["net_reward_risk"], "breakeven": s["breakeven"],
@@ -688,17 +751,20 @@ def round_to_unit(exact, capped, order, cap, unit):
     return {t: round(u * unit, 2) for t, u in out.items()}
 
 
-def whole_shares(inr_map, prices, order, cap, cash):
+def whole_shares(inr_map, prices, order, cap, cash, per_caps=None):
     shares = {}
     for t in order:
-        shares[t] = int(math.floor(inr_map[t] / prices[t] + EPS)) if inr_map[t] > 0 else 0
+        tc = per_caps.get(t, cap) if per_caps else cap
+        lim_inr = min(inr_map[t], tc)
+        shares[t] = int(math.floor(lim_inr / prices[t] + EPS)) if lim_inr > 0 else 0
     spent = sum(shares[t] * prices[t] for t in order)
     left = cash - spent
     while True:
         best, gap = None, None
         for t in order:
             p = prices[t]
-            if p > left + EPS or (shares[t] + 1) * p > cap + EPS:
+            tc = per_caps.get(t, cap) if per_caps else cap
+            if p > left + EPS or (shares[t] + 1) * p > tc + EPS:
                 continue
             g = inr_map[t] - shares[t] * p
             if best is None or g > gap + EPS:
@@ -710,9 +776,17 @@ def whole_shares(inr_map, prices, order, cap, cash):
     return shares
 
 
-def size(rows, cfg, budget=None, prices=None, whole=True, top=None):
-    """Weights mode (whole NSE CNC shares only)."""
+def size(rows, cfg, budget=None, prices=None, whole=True, top=None, portfolio=None):
+    """Weights mode (whole NSE/BSE CNC shares only)."""
+    exchange = str((cfg or {}).get("exchange") or "NSE").strip().upper()
+    if exchange not in ("NSE", "BSE"):
+        raise SizeError("exchange must be NSE or BSE, got %r" % exchange)
+    budget_override = budget
     budget = float(budget if budget is not None else (cfg.get("budget") or 0))
+    prices = prices or {}
+    pf_cash, pf_values, pf_total = _portfolio_equity(portfolio, prices)
+    if budget <= 0 and pf_total is not None and pf_total > 0:
+        budget = pf_total
     if budget <= 0:
         raise SizeError('no budget: pass --budget or set "budget" in trader/config.json')
     buf_pct = float(cfg.get("cash_buffer_pct", 10))
@@ -722,15 +796,10 @@ def size(rows, cfg, budget=None, prices=None, whole=True, top=None):
         raise SizeError("cash_buffer_pct must be between 0 and 100")
     if not 0 < cap_pct <= 100:
         raise SizeError("max_position_pct must be above 0 and at most 100")
-    prices = prices or {}
 
     keep, dropped = normalise(rows, cfg.get("blocked"), top)
     if not keep:
         raise SizeError("nothing to size: no weights left after the blocked list")
-
-    cash_buffer = round(budget * buf_pct / 100.0, 2)
-    investable = round(budget - cash_buffer, 2)
-    cap = round(budget * cap_pct / 100.0, 2)
 
     missing = [r["ticker"] for r in keep if not prices.get(r["ticker"])]
     if missing:
@@ -738,15 +807,37 @@ def size(rows, cfg, budget=None, prices=None, whole=True, top=None):
                         "e.g. with trader-alerts: alerts.py quote %s --write)"
                         % (", ".join(missing), " ".join(missing)))
 
+    # Recompute equity with resolved prices
+    pf_cash, pf_values, pf_total = _portfolio_equity(portfolio, prices)
+    if pf_total is not None:
+        equity_base = min(budget, pf_total) if budget_override is not None else pf_total
+        cash_buffer = round(pf_total * buf_pct / 100.0, 2)
+        investable = max(0.0, round(pf_cash - cash_buffer, 2))
+        if budget_override is not None:
+            b_buf = round(budget * buf_pct / 100.0, 2)
+            if budget - b_buf < investable:
+                cash_buffer = b_buf
+                investable = max(0.0, round(budget - b_buf, 2))
+    else:
+        equity_base = budget
+        cash_buffer = round(budget * buf_pct / 100.0, 2)
+        investable = round(budget - cash_buffer, 2)
+    cap = round(equity_base * cap_pct / 100.0, 2)
+    per_caps = {r["ticker"]: max(0.0, round(cap - pf_values.get(r["ticker"], 0.0), 2)) for r in keep}
+
     while True:
         live = [dict(r) for r in keep]
         tot = sum(r["source_weight"] for r in live)
         for r in live:
             r["weight"] = 100.0 * r["source_weight"] / tot
         exact, capped = allocate(live, investable, cap)
+        for t in list(exact):
+            if exact[t] > per_caps.get(t, cap) + EPS:
+                exact[t] = per_caps[t]
+                capped.add(t)
         order = [r["ticker"] for r in sorted(live, key=lambda r: -exact[r["ticker"]])]
         inr_map = round_to_unit(exact, capped, order, cap, 0.01)
-        shares = whole_shares(inr_map, prices, order, cap, sum(inr_map.values()))
+        shares = whole_shares(inr_map, prices, order, cap, min(investable, sum(inr_map.values())), per_caps)
         inr_map = {t: round(shares[t] * prices[t], 2) for t in order}
         small = [r for r in live if inr_map[r["ticker"]] < min_order - EPS]
         if not small:
@@ -773,8 +864,8 @@ def size(rows, cfg, budget=None, prices=None, whole=True, top=None):
         })
     invested = round(sum(p["inr"] for p in positions), 2)
     return {
-        "exchange": "NSE", "currency": "INR",
-        "budget": budget, "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer,
+        "exchange": exchange, "currency": "INR",
+        "budget": equity_base, "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer,
         "investable": investable, "max_position_pct": cap_pct, "cap": cap,
         "min_order_inr": min_order, "whole_shares": True,
         "positions": positions, "invested": invested,
@@ -783,6 +874,7 @@ def size(rows, cfg, budget=None, prices=None, whole=True, top=None):
 
 
 def orders_from(result, source=""):
+    exch = str(result.get("exchange") or "NSE").strip().upper()
     out = []
     for p in result["positions"]:
         if p["shares"] <= 0:
@@ -794,7 +886,7 @@ def orders_from(result, source=""):
             why += "; capped at %s%% of %s budget" % (_num(result["max_position_pct"]), money(result["budget"]))
         out.append({
             "variety": "regular",
-            "exchange": "NSE",
+            "exchange": exch,
             "tradingsymbol": p["symbol"],
             "transaction_type": "BUY",
             "quantity": int(p["shares"]),
@@ -844,14 +936,15 @@ def report(result, orders, source=""):
 
 # ---------------------------------------------------------------- orders file
 
-def write_orders(path, orders, cfg, source="", now_utc=None):
+def write_orders(path, orders, cfg, source="", now_utc=None, exchange=None):
     d = os.path.dirname(path)
     if d:
         os.makedirs(d, exist_ok=True)
+    exch = str(exchange or (orders[0].get("exchange") if orders else None) or cfg.get("exchange") or "NSE").upper()
     doc = {
         "created_by": "trader-budget",
         "created_at": utc_iso(now_utc),
-        "exchange": "NSE",
+        "exchange": exch,
         "currency": "INR",
         "status": "proposed",
         "paper": bool(cfg.get("paper", True)),
@@ -883,35 +976,39 @@ def run_plan(a, cfg):
                 raise SizeError("--limit wants an INR price, like --limit 1285.00")
     sym = normalize_symbol(str((plan or {}).get("symbol") or ""))
     notes, price = [], None
+    all_prices = {}
     ppath = a.prices or ("trader/prices.json" if os.path.exists("trader/prices.json") else None)
-    if ppath and limit is None and sym:
+    if ppath:
         pdoc = read_json(ppath, "prices")
-        p, t, fresh = fresh_price(pdoc, sym, now)
-        if p is not None and fresh:
-            price = p
-            if round_paise(p) > round_paise(_f(plan.get("entry")) or 0):
-                notes.append("%s last %s (as of %s IST) is above the plan's entry %s, so the risk "
-                             "is bigger: sized at %s." % (sym, money(p), to_ist(t).strftime("%H:%M"),
-                                                          money(plan.get("entry")), money(p)))
-        elif p is not None:
-            notes.append("%s in %s is %s: not used (older than %d minutes). Sized at the plan's entry."
-                         % (sym, ppath, ("from " + to_ist(t).strftime("%Y-%m-%d %H:%M") + " IST")
-                            if t else "undated", FRESH_MINUTES))
-    cash = None
+        all_prices = load_prices(ppath)
+        if limit is None and sym:
+            p, t, fresh = fresh_price(pdoc, sym, now)
+            if p is not None and fresh:
+                price = p
+                if round_paise(p) > round_paise(_f(plan.get("entry")) or 0):
+                    notes.append("%s last %s (as of %s IST) is above the plan's entry %s, so the risk "
+                                 "is bigger: sized at %s." % (sym, money(p), to_ist(t).strftime("%H:%M"),
+                                                              money(plan.get("entry")), money(p)))
+            elif p is not None:
+                notes.append("%s in %s is %s: not used (older than %d minutes). Sized at the plan's entry."
+                             % (sym, ppath, ("from " + to_ist(t).strftime("%Y-%m-%d %H:%M") + " IST")
+                                if t else "undated", FRESH_MINUTES))
+    pf, cash = None, None
     if a.portfolio and os.path.exists(a.portfolio):
         pf = read_json(a.portfolio, "portfolio")
         cash = _f(pf.get("cash")) if isinstance(pf, dict) else None
-    s = size_trade(plan, cfg, a.budget, limit, price, cash, today)
+    s = size_trade(plan, cfg, a.budget, limit, price, cash, today, portfolio=pf, prices=all_prices,
+                   tick_size=a.tick_size)
     order = kite_order(s)
     if order and a.write:
         src = "trader/plan.json (%s %s %s)" % (s["symbol"], s["setup"] or "plan", s["date"] or today)
-        write_orders(a.write, [order], cfg, src, now)
+        write_orders(a.write, [order], cfg, src, now, s["exchange"])
     if a.json:
         print(json.dumps({"sizing": s, "orders": [order] if order else [], "notes": notes}, indent=2))
     else:
         print(plan_report(s, order, notes))
         if order and a.write:
-            print("Wrote 1 proposed NSE order to %s" % a.write)
+            print("Wrote 1 proposed %s order to %s" % (s["exchange"], a.write))
     return 0 if order else 1
 
 
@@ -927,16 +1024,19 @@ def run_weights(a, cfg):
     prices = load_prices(a.prices)
     if not prices and os.path.exists("trader/prices.json") and not a.prices:
         prices = load_prices("trader/prices.json")
-    result = size(rows, cfg, a.budget, prices, whole=True, top=a.top)
+    pf = None
+    if a.portfolio and os.path.exists(a.portfolio):
+        pf = read_json(a.portfolio, "portfolio")
+    result = size(rows, cfg, a.budget, prices, whole=True, top=a.top, portfolio=pf)
     orders = orders_from(result, source)
     if a.write:
-        write_orders(a.write, orders, cfg, source, parse_now(a.now))
+        write_orders(a.write, orders, cfg, source, parse_now(a.now), result["exchange"])
     if a.json:
         print(json.dumps({"result": result, "orders": orders}, indent=2))
     else:
         print(report(result, orders, source))
         if a.write:
-            print("Wrote %d proposed NSE CNC orders to %s" % (len(orders), a.write))
+            print("Wrote %d proposed %s CNC orders to %s" % (len(orders), result["exchange"], a.write))
     return 0
 
 
@@ -947,9 +1047,10 @@ def main(argv=None):
     ap.add_argument("--budget", type=float, help="override the INR budget in the config")
     ap.add_argument("--limit", nargs="?", const="plan", metavar="PRICE",
                     help="a LIMIT order instead of MARKET, at the plan's entry or at PRICE")
+    ap.add_argument("--tick-size", type=float, help="override NSE monthly tick size (e.g. 0.05 or 0.10)")
     ap.add_argument("--prices", help="prices JSON (default trader/prices.json if it exists)")
     ap.add_argument("--portfolio", default="trader/portfolio.json",
-                    help="your account; its cash caps the size if it exists")
+                    help="your account; its cash and holdings cap the size if it exists")
     ap.add_argument("--now", help='pretend it is this IST time, e.g. "2026-12-11 10:00"')
     ap.add_argument("--write", nargs="?", const="trader/orders.json", metavar="PATH",
                     help="write the proposed order (default trader/orders.json)")

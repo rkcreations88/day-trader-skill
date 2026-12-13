@@ -192,6 +192,53 @@ class NseSizingAndCharges(unittest.TestCase):
         with self.assertRaises(size.SizeError):
             size.size(rows, cfg(), prices={"RELIANCE": 1285.5})  # missing prices for others
 
+    def test_portfolio_equity_alignment_with_risk_and_bse_tick_overrides(self):
+        risk_mod = load("trader-risk", "check")
+        t_now = risk_mod.parse_now(NOW)
+        p_simple = {"symbol": "RELIANCE", "side": "buy", "date": TODAY, "entry_time": "10:00 AM",
+                    "entry": 1000.0, "stop": 950.0, "target": 1100.0}
+        c_wide = cfg(budget=100000, cash_buffer_pct=10, max_position_pct=75, max_loss_per_trade_inr=50000)
+
+        # 1. Appreciated account (cash ₹50k + ₹100k TCS CNC = ₹150k total -> ₹15k buffer -> max ₹35k = 35 shares)
+        pf_up = {"cash": 50000.0, "positions": [
+            {"tradingsymbol": "TCS", "product": "CNC", "shares": 25,
+             "lots": [{"shares": 25, "cost": 100000.0, "product": "CNC"}]}
+        ]}
+        pmap = {"RELIANCE": 1000.0, "TCS": 4000.0}
+        s_up = size.size_trade(p_simple, c_wide, today=TODAY, portfolio=pf_up, prices=pmap)
+        self.assertEqual(s_up["qty"], 35)
+        r_up = risk_mod.check([size.kite_order(s_up)], c_wide, portfolio=pf_up, prices=pmap,
+                              price_times={k: t_now for k in pmap}, now=t_now)
+        self.assertEqual(r_up["results"][0]["verdict"], "PASS", r_up["results"][0]["reasons"])
+
+        # 2. Drawdown account (cash ₹60k, no holdings -> 75% position cap = ₹45k = 45 shares)
+        pf_dn = {"cash": 60000.0, "positions": []}
+        s_dn = size.size_trade(p_simple, c_wide, today=TODAY, portfolio=pf_dn, prices=pmap)
+        self.assertEqual(s_dn["qty"], 45)
+        r_dn = risk_mod.check([size.kite_order(s_dn)], c_wide, portfolio=pf_dn, prices=pmap,
+                              price_times={k: t_now for k in pmap}, now=t_now)
+        self.assertEqual(r_dn["results"][0]["verdict"], "PASS", r_dn["results"][0]["reasons"])
+
+        # 3. Existing RELIANCE holding (₹30k held on ₹100k total -> remaining 75% cap = ₹45k = 45 shares)
+        pf_same = {"cash": 70000.0, "positions": [
+            {"tradingsymbol": "RELIANCE", "product": "CNC", "shares": 30,
+             "lots": [{"shares": 30, "cost": 30000.0, "product": "CNC"}]}
+        ]}
+        s_same = size.size_trade(p_simple, c_wide, today=TODAY, portfolio=pf_same, prices=pmap)
+        self.assertEqual(s_same["qty"], 45)
+        r_same = risk_mod.check([size.kite_order(s_same)], c_wide, portfolio=pf_same, prices=pmap,
+                                price_times={k: t_now for k in pmap}, now=t_now)
+        self.assertEqual(r_same["results"][0]["verdict"], "PASS", r_same["results"][0]["reasons"])
+
+        # 4. BSE exchange & monthly tick_size override propagate to charges and Kite legs
+        s_bse = size.size_trade(dict(p_simple, entry=985.04, stop=975.04, target=1005.04),
+                                cfg(exchange="BSE", max_loss_per_trade_inr=50000), today=TODAY, tick_size=0.10)
+        o_bse = size.kite_order(s_bse)
+        self.assertEqual(o_bse["exchange"], "BSE")
+        self.assertEqual(o_bse["stop_loss"]["exchange"], "BSE")
+        self.assertEqual(s_bse["entry"], 985.0)
+        self.assertEqual(s_bse["tick_size"], 0.10)
+
 
 if __name__ == "__main__":
     unittest.main()

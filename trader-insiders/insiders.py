@@ -75,11 +75,75 @@ class InsiderError(Exception):
 
 def normalize_symbol(sym):
     s = (sym or "").strip().upper()
-    if s.startswith("NSE:"):
-        s = s[4:]
+    for pfx in ("NSE:", "BSE:", "NFO:", "BFO:"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
     if s.endswith(".NS") or s.endswith(".BO"):
         s = s[:-3]
     return s
+
+
+DEFAULT_NSE_NAMES = {
+    "ADANIENT": "Adani Enterprises Limited",
+    "ADANIPORTS": "Adani Ports and Special Economic Zone Limited",
+    "APOLLOHOSP": "Apollo Hospitals Enterprise Limited",
+    "ASIANPAINT": "Asian Paints Limited",
+    "AXISBANK": "Axis Bank Limited",
+    "BAJAJ-AUTO": "Bajaj Auto Limited",
+    "BAJAJFINSV": "Bajaj Finserv Limited",
+    "BAJFINANCE": "Bajaj Finance Limited",
+    "BEL": "Bharat Electronics Limited",
+    "BHARTIARTL": "Bharti Airtel Limited",
+    "BPCL": "Bharat Petroleum Corporation Limited",
+    "BRITANNIA": "Britannia Industries Limited",
+    "CAMPUS": "Campus Activewear Limited",
+    "CIPLA": "Cipla Limited",
+    "CLEAN": "Clean Science and Technology Limited",
+    "COALINDIA": "Coal India Limited",
+    "DRREDDY": "Dr. Reddy's Laboratories Limited",
+    "EICHERMOT": "Eicher Motors Limited",
+    "FACT": "The Fertilisers and Chemicals Travancore Limited",
+    "GRASIM": "Grasim Industries Limited",
+    "HAL": "Hindustan Aeronautics Limited",
+    "HCLTECH": "HCL Technologies Limited",
+    "HDFCBANK": "HDFC Bank Limited",
+    "HDFCLIFE": "HDFC Life Insurance Company Limited",
+    "HEROMOTOCO": "Hero MotoCorp Limited",
+    "HINDALCO": "Hindalco Industries Limited",
+    "HINDUNILVR": "Hindustan Unilever Limited",
+    "ICICIBANK": "ICICI Bank Limited",
+    "IDEA": "Vodafone Idea Limited",
+    "INDUSINDBK": "IndusInd Bank Limited",
+    "INFY": "Infosys Limited",
+    "ITC": "ITC Limited",
+    "JSWSTEEL": "JSW Steel Limited",
+    "KOTAKBANK": "Kotak Mahindra Bank Limited",
+    "LT": "Larsen & Toubro Limited",
+    "M&M": "Mahindra & Mahindra Limited",
+    "MARUTI": "Maruti Suzuki India Limited",
+    "NESTLEIND": "Nestle India Limited",
+    "NTPC": "NTPC Limited",
+    "OIL": "Oil India Limited",
+    "ONGC": "Oil and Natural Gas Corporation Limited",
+    "POWERGRID": "Power Grid Corporation of India Limited",
+    "RELIANCE": "Reliance Industries Limited",
+    "ROUTE": "Route Mobile Limited",
+    "SBILIFE": "SBI Life Insurance Company Limited",
+    "SBIN": "State Bank of India",
+    "SHRIRAMFIN": "Shriram Finance Limited",
+    "STAR": "Strides Pharma Science Limited",
+    "SUNPHARMA": "Sun Pharmaceutical Industries Limited",
+    "TATACONSUM": "Tata Consumer Products Limited",
+    "TATAMOTORS": "Tata Motors Limited",
+    "TATASTEEL": "Tata Steel Limited",
+    "TCS": "Tata Consultancy Services Limited",
+    "TECHM": "Tech Mahindra Limited",
+    "TITAN": "Titan Company Limited",
+    "TRENT": "Trent Limited",
+    "ULTRACEMCO": "UltraTech Cement Limited",
+    "WIPRO": "Wipro Limited",
+}
 
 
 def _norm_company(text):
@@ -152,8 +216,13 @@ def load_json(path):
 
 
 def universe_maps(path="trader/universe.txt"):
-    """({SYMBOL: name}, {norm_company: SYMBOL}) from trader/universe.txt."""
+    """({SYMBOL: name}, {norm_company: SYMBOL}) from trader/universe.txt (with NSE blue-chip fallback)."""
     sym_to_name, name_to_sym = {}, {}
+    for sym, name in DEFAULT_NSE_NAMES.items():
+        sym_to_name[sym] = name
+        cn = _norm_company(name)
+        if cn:
+            name_to_sym[cn] = sym
     if path and os.path.isfile(path):
         with open(path, encoding="utf-8", errors="replace") as fh:
             for ln in fh:

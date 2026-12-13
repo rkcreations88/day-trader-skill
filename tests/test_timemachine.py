@@ -233,6 +233,24 @@ class NseTimeMachine(unittest.TestCase):
             self.assertIn("* median", chart_out)
             self.assertIn("NSE RELIANCE", chart_out)
 
+    def test_defaults_until_to_plan_flat_by_preserves_atr_rule_and_fills_opening_target_gap(self):
+        # 1. Omitting --until honors plan["flat_by"] ("15:15") instead of simulating through 15:30 IST
+        p = tm.normalize_plan(PLAN)
+        doc_fb = tm.time_machine(TEXT, p, NOW_UTC, replays=200, seed=19)
+        self.assertEqual(doc_fb["mc"]["until"], "15:15")
+
+        # 2. stop_rule="atr" stays "atr" in plan output and runs dynamic ATR(14) stop in history_replay
+        p_atr = tm.normalize_plan(dict(PLAN, stop_rule="atr", stop_param=1.5))
+        doc_atr = tm.time_machine(TEXT, p_atr, NOW_UTC, replays=200, seed=19)
+        self.assertEqual(doc_atr["plan"]["stop_rule"], "atr")
+        self.assertEqual(doc_atr["history"]["rule"]["stop_rule"], "atr")
+        self.assertIn("ATR(14)", "\n".join(tm.report(doc_atr)))
+
+        # 3. Bar opening at/above target (op >= target) fills resting SELL LIMIT target before intrabar pullback
+        oc, ex_px, _, _ = tm._eval_bar_step(1300.0, 1302.0, 1275.0, 1280.0,
+                                            1278.0, 1276.7, 1293.0, True, None, None, False, False)
+        self.assertEqual((oc, ex_px), ("target", 1300.0))
+
 
 if __name__ == "__main__":
     unittest.main()

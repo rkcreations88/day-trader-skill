@@ -110,7 +110,8 @@ NOTE = "A scan is a list of charts that match a rule, not a list of stocks to bu
 
 # Official 2026 NSE equity trading holidays (weekdays) and provisional 2027 dates
 # (lunar holidays in 2027 should be verified against NSE's annual circular).
-NSE_HOLIDAYS = {
+_FALLBACK_HOLIDAYS = {
+    "2026-01-15": "Municipal Corporation Election - Maharashtra",
     "2026-01-26": "Republic Day",
     "2026-03-03": "Holi",
     "2026-03-26": "Shri Ram Navami",
@@ -140,7 +141,26 @@ NSE_HOLIDAYS = {
     "2027-10-29": "Diwali Laxmi Pujan (Muhurat session only)",
     "2027-11-15": "Prakash Gurpurb Sri Guru Nanak Dev (provisional)",
 }
-CALENDAR_YEARS = (2026, 2027)
+_FALLBACK_SPECIAL_SESSIONS = {
+    "2026-02-01": {"name": "Union Budget special live session", "open": "09:15", "close": "15:30"},
+}
+
+
+def _load_nse_calendar():
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "trader-risk", "nse_calendar.json")
+    try:
+        with open(p, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        return (
+            tuple(doc.get("years") or (2026, 2027)),
+            dict(doc.get("holidays") or _FALLBACK_HOLIDAYS),
+            dict(doc.get("special_sessions") or _FALLBACK_SPECIAL_SESSIONS),
+        )
+    except (OSError, ValueError, TypeError):
+        return (2026, 2027), dict(_FALLBACK_HOLIDAYS), dict(_FALLBACK_SPECIAL_SESSIONS)
+
+
+CALENDAR_YEARS, NSE_HOLIDAYS, NSE_SPECIAL_SESSIONS = _load_nse_calendar()
 IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
 OPEN = datetime.time(9, 15)
 CLOSE = datetime.time(15, 30)
@@ -198,21 +218,55 @@ def parse_hhmm(text, flag="--at"):
     return datetime.time(int(m.group(1)), int(m.group(2)))
 
 
-def trading_day(d):
-    """(is_trading_day, reason). Weekends and the NSE holiday list."""
+def _cfg_holidays(cfg):
+    raw = (cfg or {}).get("extra_holidays")
+    if isinstance(raw, dict):
+        return {str(k).strip(): str(v or "custom holiday") for k, v in raw.items() if str(k).strip()}
+    if isinstance(raw, list):
+        return {str(x).strip(): "custom holiday" for x in raw if str(x).strip()}
+    return {}
+
+
+def _cfg_special_sessions(cfg):
+    out = dict(NSE_SPECIAL_SESSIONS)
+    raw = (cfg or {}).get("special_sessions")
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if str(k).strip():
+                out[str(k).strip()] = v if isinstance(v, dict) else {"name": str(v or "special session")}
+    elif isinstance(raw, list):
+        for x in raw:
+            if str(x).strip():
+                out[str(x).strip()] = {"name": "special session"}
+    return out
+
+
+def trading_day(d, cfg=None):
+    """(is_trading_day, reason). Weekends, NSE holidays, and special sessions."""
+    iso_d = d.isoformat()
+    specials = _cfg_special_sessions(cfg)
+    if iso_d in specials:
+        sp = specials[iso_d]
+        return True, (sp.get("name") or "") if isinstance(sp, dict) else str(sp)
+    extra = _cfg_holidays(cfg)
+    if iso_d in extra:
+        return False, "NSE holiday: " + extra[iso_d]
     if d.weekday() >= 5:
         return False, "weekend"
-    name = NSE_HOLIDAYS.get(d.isoformat())
+    name = NSE_HOLIDAYS.get(iso_d)
     if name:
         return False, "NSE holiday: " + name
     return True, ""
 
 
-def session(d):
+def session(d, cfg=None):
     """(open_time, close_time) in IST, or None if closed all day."""
-    ok, _ = trading_day(d)
+    ok, _ = trading_day(d, cfg)
     if not ok:
         return None
+    sp = _cfg_special_sessions(cfg).get(d.isoformat())
+    if isinstance(sp, dict) and sp.get("open") and sp.get("close"):
+        return parse_hhmm(sp["open"], "special_sessions.open"), parse_hhmm(sp["close"], "special_sessions.close")
     return OPEN, CLOSE
 
 
@@ -231,8 +285,10 @@ def day_label(d):
 def normalize_symbol(sym):
     """Canonical NSE symbol: 'RELIANCE.NS' or 'NSE:RELIANCE' -> 'RELIANCE'. Index '^NSEI' stays '^NSEI'."""
     s = (sym or "").strip().upper()
-    if s.startswith("NSE:"):
-        s = s[4:]
+    for pfx in ("NSE:", "BSE:", "NFO:", "BFO:"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
     if s.startswith("^"):
         return s
     if s.endswith(".NS"):
@@ -529,12 +585,12 @@ def rsi(closes, n=14):
     return 100 - 100 / (1 + ag / al) if al else 100.0
 
 
-def daily_closes(series, now_utc):
+def daily_closes(series, now_utc, cfg=None):
     """[(date, close)] of COMPLETE daily bars: null closes dropped, today's bar dropped
     until the 15:30 IST close, anything dated after the clock dropped."""
     now = to_ist(now_utc)
     today = now.date()
-    s = session(today)
+    s = session(today, cfg)
     today_done = s is None or now.time() >= s[1]
     out = {}
     for ts, c in zip(series["t"], series["c"]):
@@ -545,6 +601,26 @@ def daily_closes(series, now_utc):
             continue
         out[d] = float(c)
     return sorted(out.items())
+
+
+def _daily_volumes(series, now_utc, cfg=None):
+    """{date: volume} for completed daily bars when per-bar volume is available."""
+    vols = series.get("v")
+    if not isinstance(vols, list):
+        return {}
+    now = to_ist(now_utc)
+    today = now.date()
+    s = session(today, cfg)
+    today_done = s is None or now.time() >= s[1]
+    out = {}
+    for ts, c, v in zip(series["t"], series["c"], vols):
+        if c is None or v is None:
+            continue
+        d = ts_to_ist(ts).date()
+        if d > today or (d == today and not today_done):
+            continue
+        out[d] = int(v)
+    return out
 
 
 def find_setups(closes):
@@ -570,39 +646,73 @@ def find_setups(closes):
     if r_prev is not None and r_prev < 30 and last > c[-2]:
         tags.append("oversold_bounce")
     return tags, {"rsi": r, "rsi_prev": r_prev, "high20": hi20, "ma20": ma20,
-                  "run_pct": run * 100, "range5_pct": rng5 * 100}
+                  "flag_high": max(c[-5:]), "run_pct": run * 100, "range5_pct": rng5 * 100}
 
 
-def scan_daily(data, symbols, now_utc, min_price, min_volume):
+def _daily_level(closes, tags, nums):
+    """Trigger level for trader-entry --setup level on the next NSE session."""
+    if "bull_flag" in tags and "breakout_20d" not in tags:
+        return round(float(nums["flag_high"]), 2)
+    return round(float(closes[-1]), 2)
+
+
+def scan_daily(data, symbols, now_utc, min_price, min_volume, cfg=None):
     """Pure. data = {SYM: series}. Returns (hits, counts, last_date)."""
     hits, dates = [], {}
     counts = {"requested": len(symbols), "fetched": 0, "illiquid": 0, "short": 0, "scanned": 0}
+    now_ist = to_ist(now_utc)
+    today = now_ist.date()
+    s_today = session(today, cfg)
+    preopen_t = datetime.time(9, 0)
     for sym in symbols:
         s = data.get(sym)
         if not s:
             continue
         counts["fetched"] += 1
-        bars = daily_closes(s, now_utc)
+        bars = daily_closes(s, now_utc, cfg)
+        bvols = _daily_volumes(s, now_utc, cfg)
         meta = s.get("meta") or {}
-        price = meta.get("regularMarketPrice")
-        if price is None and bars:
-            price = bars[-1][1]
-        vol = meta.get("regularMarketVolume")
-        if price is None or price < min_price or (min_volume > 0 and (vol is None or vol < min_volume)):
+        d_last = bars[-1][0] if bars else None
+        # Prefer the completed session's close and volume so pre-open / early-morning meta resets
+        # never misclassify liquid NSE stocks while today's bar is still in progress.
+        price = bars[-1][1] if bars else meta.get("regularMarketPrice")
+        if d_last is not None and d_last in bvols:
+            vol = bvols[d_last]
+            vol_partial = False
+        else:
+            meta_vol = meta.get("regularMarketVolume")
+            rmt = meta.get("regularMarketTime")
+            rmt_day = ts_to_ist(rmt).date() if isinstance(rmt, (int, float)) else None
+            in_morning_reset = bool(
+                s_today and preopen_t <= now_ist.time() < s_today[1]
+                and (d_last is None or d_last < today)
+                and (rmt_day is None or rmt_day == today)
+            )
+            if in_morning_reset and (meta_vol is None or meta_vol < min_volume):
+                vol = None
+                vol_partial = True
+            else:
+                vol = meta_vol
+                vol_partial = False
+        if price is None or price < min_price or (min_volume > 0 and not vol_partial and (vol is None or vol < min_volume)):
             counts["illiquid"] += 1
             continue
         if len(bars) < MIN_DAILY_BARS:
             counts["short"] += 1
             continue
         counts["scanned"] += 1
-        d_last = bars[-1][0]
         dates[d_last] = dates.get(d_last, 0) + 1
         closes = [c for _, c in bars]
         tags, nums = find_setups(closes)
         if tags:
-            hits.append({"symbol": sym, "setups": tags, "price": round(closes[-1], 2),
-                         "close_date": d_last.isoformat(), "rsi": round(nums["rsi"], 1),
-                         "volume": int(vol) if vol is not None else None})
+            row = {"symbol": sym, "setups": tags, "price": round(closes[-1], 2),
+                   "level": _daily_level(closes, tags, nums),
+                   "high20": round(nums["high20"], 2),
+                   "close_date": d_last.isoformat(), "rsi": round(nums["rsi"], 1),
+                   "volume": int(vol) if vol is not None else None}
+            if vol_partial:
+                row["volume_partial"] = True
+            hits.append(row)
     hits.sort(key=lambda h: (-(h["price"] * (h["volume"] or 0)), h["symbol"]))
     last_date = max(dates, key=lambda d: (dates[d], d)) if dates else None
     counts["hits"] = len(hits)
@@ -671,24 +781,24 @@ def orb_hit(bars, n_range):
         b = bars[k]
         if b["c"] > oh:
             closes_at = b["start"] + datetime.timedelta(minutes=BAR_MIN)
-            return {"price": round(b["c"], 2), "at": clock_label(closes_at),
+            return {"price": round(b["c"], 2), "level": round(oh, 2), "at": clock_label(closes_at),
                     "bar_start": b["start"].strftime("%H:%M"), "bar_index": k,
                     "or_high": round(oh, 2), "or_low": round(ol, 2),
                     "pct_over": round((b["c"] / oh - 1) * 100, 2), "_t": closes_at}
     return None
 
 
-def orb_window(now_utc, at, or_minutes, until, explicit_day=None):
+def orb_window(now_utc, at, or_minutes, until, explicit_day=None, cfg=None):
     """-> (day, cutoff naive IST) or raise ScanError with the plain message."""
     now = to_ist(now_utc)
     day = explicit_day or now.date()
     if or_minutes < BAR_MIN or or_minutes % BAR_MIN or or_minutes > 120:
         raise ScanError("--or-minutes wants a multiple of 5 from 5 to 120 (15 is the classic)")
-    ok, why = trading_day(day)
+    ok, why = trading_day(day, cfg)
     if not ok:
         raise ScanError("No session on %s (%s): NSE is closed. Run orb on a trading day "
                         "after the opening range, or replay a past day with --offline." % (day_label(day), why))
-    s = session(day)
+    s = session(day, cfg)
     range_end = slot(day, or_minutes // BAR_MIN)
     first_close = range_end + datetime.timedelta(minutes=BAR_MIN)
     close_dt = datetime.datetime.combine(day, s[1])
@@ -965,6 +1075,7 @@ def cmd_pulse(a):
 def cmd_daily(a):
     t0 = time.time()
     now = parse_now(a.now)
+    cfg = read_config(getattr(a, "config", None))
     offline_syms = None
     if a.offline:
         data, failed = load_offline(a.offline)
@@ -974,7 +1085,7 @@ def cmd_daily(a):
         progress(a, "Fetching NSE daily closes for %s symbols (%d spark requests)..."
                  % ("{:,}".format(len(symbols)), (len(symbols) + SPARK_MAX - 1) // SPARK_MAX))
         data, failed = fetch_spark(symbols, "3mo", "1d", a.pause, a)
-    hits, counts, last_date = scan_daily(data, symbols, now, a.min_price, a.min_volume)
+    hits, counts, last_date = scan_daily(data, symbols, now, a.min_price, a.min_volume, cfg=cfg)
     nfailed = len(symbols) - counts["fetched"]
     as_of = ("%s close" % last_date.isoformat()) if last_date else None
     doc = {"created_by": "trader-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "daily",
@@ -1039,7 +1150,7 @@ def cmd_orb(a):
                 explicit_day = max(days)
                 if at is None:
                     raise ScanError("offline replay: give --at HH:MM or --now \"YYYY-MM-DD HH:MM\"")
-    day, cutoff = orb_window(now, at, a.or_minutes, until, explicit_day)
+    day, cutoff = orb_window(now, at, a.or_minutes, until, explicit_day, cfg=cfg)
     symbols = read_symbols(a, offline_syms)
     confirm = None
     if not a.offline:
@@ -1148,6 +1259,7 @@ def main(argv=None):
 
     p = sub.add_parser("daily", help="pre-market setups from daily closes")
     common(p, 20.0, 500000)
+    p.add_argument("--config", default="trader/config.json")
     p = sub.add_parser("orb", help="opening-range breakouts so far today")
     common(p, 20.0, 0)
     p.add_argument("--or-minutes", type=int, default=15)

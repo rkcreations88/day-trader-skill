@@ -148,11 +148,82 @@ def parse_time(value):
 
 def normalize_symbol(sym):
     s = (sym or "").strip().upper()
-    if s.startswith("NSE:"):
-        s = s[4:]
+    for pfx in ("NSE:", "BSE:", "NFO:", "BFO:"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
     if s.endswith(".NS") or s.endswith(".BO"):
         s = s[:-3]
     return s
+
+
+# Built-in NSE Nifty 50 + common-word symbol names so NSE RSS matching is accurate even before
+# `scan.py universe` has created trader/universe.txt.
+DEFAULT_NSE_NAMES = {
+    "ADANIENT": "Adani Enterprises Limited",
+    "ADANIPORTS": "Adani Ports and Special Economic Zone Limited",
+    "APOLLOHOSP": "Apollo Hospitals Enterprise Limited",
+    "ASIANPAINT": "Asian Paints Limited",
+    "AXISBANK": "Axis Bank Limited",
+    "BAJAJ-AUTO": "Bajaj Auto Limited",
+    "BAJAJFINSV": "Bajaj Finserv Limited",
+    "BAJFINANCE": "Bajaj Finance Limited",
+    "BEL": "Bharat Electronics Limited",
+    "BHARTIARTL": "Bharti Airtel Limited",
+    "BPCL": "Bharat Petroleum Corporation Limited",
+    "BRITANNIA": "Britannia Industries Limited",
+    "CAMPUS": "Campus Activewear Limited",
+    "CIPLA": "Cipla Limited",
+    "CLEAN": "Clean Science and Technology Limited",
+    "COALINDIA": "Coal India Limited",
+    "DRREDDY": "Dr. Reddy's Laboratories Limited",
+    "EICHERMOT": "Eicher Motors Limited",
+    "FACT": "The Fertilisers and Chemicals Travancore Limited",
+    "GRASIM": "Grasim Industries Limited",
+    "HAL": "Hindustan Aeronautics Limited",
+    "HCLTECH": "HCL Technologies Limited",
+    "HDFCBANK": "HDFC Bank Limited",
+    "HDFCLIFE": "HDFC Life Insurance Company Limited",
+    "HEROMOTOCO": "Hero MotoCorp Limited",
+    "HINDALCO": "Hindalco Industries Limited",
+    "HINDUNILVR": "Hindustan Unilever Limited",
+    "ICICIBANK": "ICICI Bank Limited",
+    "IDEA": "Vodafone Idea Limited",
+    "INDUSINDBK": "IndusInd Bank Limited",
+    "INFY": "Infosys Limited",
+    "ITC": "ITC Limited",
+    "JSWSTEEL": "JSW Steel Limited",
+    "KOTAKBANK": "Kotak Mahindra Bank Limited",
+    "LT": "Larsen & Toubro Limited",
+    "M&M": "Mahindra & Mahindra Limited",
+    "MARUTI": "Maruti Suzuki India Limited",
+    "NESTLEIND": "Nestle India Limited",
+    "NTPC": "NTPC Limited",
+    "OIL": "Oil India Limited",
+    "ONGC": "Oil and Natural Gas Corporation Limited",
+    "POWERGRID": "Power Grid Corporation of India Limited",
+    "RELIANCE": "Reliance Industries Limited",
+    "ROUTE": "Route Mobile Limited",
+    "SBILIFE": "SBI Life Insurance Company Limited",
+    "SBIN": "State Bank of India",
+    "SHRIRAMFIN": "Shriram Finance Limited",
+    "STAR": "Strides Pharma Science Limited",
+    "SUNPHARMA": "Sun Pharmaceutical Industries Limited",
+    "TATACONSUM": "Tata Consumer Products Limited",
+    "TATAMOTORS": "Tata Motors Limited",
+    "TATASTEEL": "Tata Steel Limited",
+    "TCS": "Tata Consultancy Services Limited",
+    "TECHM": "Tech Mahindra Limited",
+    "TITAN": "Titan Company Limited",
+    "TRENT": "Trent Limited",
+    "ULTRACEMCO": "UltraTech Cement Limited",
+    "WIPRO": "Wipro Limited",
+}
+_WORD_TICKERS = {
+    "OIL", "IDEA", "FACT", "CLEAN", "STAR", "ROUTE", "CAMPUS", "FOCUS", "TRUST",
+    "POWER", "GLOBAL", "UNITED", "FINE", "GREEN", "HAPPY", "HOME", "TEAM", "MARKS",
+    "PAGE", "METRO", "INDIA", "BANK", "CORP", "CAPITAL",
+}
 
 
 def yahoo_symbol(ticker):
@@ -172,8 +243,8 @@ def load_json(path):
 
 
 def universe_names(path="trader/universe.txt"):
-    """{SYMBOL: Company Name} from trader/universe.txt (one SYMBOL|Name per line)."""
-    out = {}
+    """{SYMBOL: Company Name} from trader/universe.txt (with built-in NSE blue-chip fallback)."""
+    out = dict(DEFAULT_NSE_NAMES)
     if path and os.path.isfile(path):
         with open(path, encoding="utf-8", errors="replace") as fh:
             for ln in fh:
@@ -294,21 +365,26 @@ def _norm_company(text):
 
 
 def _match_nse_symbol(title, desc, link, watch):
-    """Match an NSE RSS item to watched symbols by PDF link prefix, symbol token, or company name."""
+    """Match an NSE RSS item strictly via PDF symbol prefix or issuing company <title> (never free-text desc)."""
     matched = []
+    link_up = (link or "").upper()
     fname = os.path.basename(urllib.parse.urlparse(link or "").path).upper()
     title_norm = _norm_company(title)
-    hay_upper = ("%s %s" % (title or "", desc or "")).upper()
+    title_up = (title or "").upper()
     for sym, cname in watch.items():
-        if fname.startswith(sym + "_") or ("/" + sym + "_") in (link or "").upper():
+        if fname.startswith(sym + "_") or ("/" + sym + "_") in link_up:
             matched.append(sym)
             continue
-        if cname:
-            cn = _norm_company(cname)
+        eff_name = cname or DEFAULT_NSE_NAMES.get(sym)
+        if eff_name:
+            cn = _norm_company(eff_name)
             if cn and cn == title_norm:
                 matched.append(sym)
-                continue
-        if len(sym) >= 3 and re.search(r"(?<![A-Z0-9])%s(?![A-Z0-9])" % re.escape(sym), hay_upper):
+            continue
+        if title_norm and title_norm == sym.lower():
+            matched.append(sym)
+        elif len(sym) >= 4 and sym not in _WORD_TICKERS \
+                and re.search(r"(?<![A-Z0-9&-])%s(?![A-Z0-9&-])" % re.escape(sym), title_up):
             matched.append(sym)
     return sorted(set(matched))
 
@@ -621,7 +697,7 @@ def main(argv=None):
     else:
         sys.stdout.write(render(shown, errors, now, moves, args.move_pct, pulse))
     if not args.dry_run:
-        remember(items, state, now)
+        remember(shown, state, now)
         folder = os.path.dirname(args.state)
         if folder:
             os.makedirs(folder, exist_ok=True)

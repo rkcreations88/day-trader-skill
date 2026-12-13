@@ -163,6 +163,38 @@ class Cli(unittest.TestCase):
         self.assertEqual(rc_rr, 0)
         self.assertTrue(any("min_reward_risk" in w for w in json.loads(out_rr)["warnings"]))
 
+        # --entry on a triggered entry.json preserves entry_time & entry_bar for timemachine,
+        # --tick-size overrides monthly NSE tick, and multi-session chart supplies 14-bar ATR at 09:20
+        tm_mod = load("trader-timemachine", "timemachine")
+        rc_adj, out_adj, err_adj = run(exitp, [
+            "plan", "--from", "trader/entry.json", "--entry", "985.04", "--stop", "price:975.04",
+            "--target", "2R", "--tick-size", "0.10", "--now", "2026-12-11 10:01", "--json",
+        ])
+        self.assertEqual(rc_adj, 0, err_adj)
+        adj_doc = json.loads(out_adj)
+        self.assertEqual((adj_doc["entry_time"], adj_doc["entry_bar"], adj_doc["tick_size"], adj_doc["entry"]),
+                         ("10:00 AM", 8, 0.1, 985.0))
+        self.assertEqual(tm_mod.normalize_plan(adj_doc)["entry_bar"], 8)
+
+        # Multi-session chart at 09:20 IST (only 1 bar today) uses prior-session bars for 14-bar ATR
+        t_prev = entryp.ts_of(entryp.parse_now("2026-12-10 14:00"))
+        stamps = [t_prev + 300 * i for i in range(15)] + [entryp.ts_of(entryp.parse_now("2026-12-11 09:15"))]
+        multi = json.dumps({"chart": {"result": [{
+            "meta": {"symbol": "RELIANCE.NS", "regularMarketTime": stamps[-1] + 300},
+            "timestamp": stamps,
+            "indicators": {"quote": [{"open": [1280.0] * 16, "high": [1282.0] * 16,
+                                      "low": [1278.0] * 16, "close": [1280.0] * 16, "volume": [1000] * 16}]},
+        }]}})
+        with open("trader/multi.json", "w", encoding="utf-8") as fh:
+            fh.write(multi)
+        rc_m, out_m, err_m = run(exitp, [
+            "plan", "--symbol", "RELIANCE", "--entry", "1285.5", "--time", "9:20 AM", "--entry-bar", "0",
+            "--date", "2026-12-11", "--stop", "atr:1.5", "--offline", "trader/multi.json",
+            "--now", "2026-12-11 09:21", "--json",
+        ])
+        self.assertEqual(rc_m, 0, err_m)
+        self.assertEqual(json.loads(out_m)["atr_bars"], 14)
+
     def test_skill_doc_has_safety(self):
         with open(os.path.join(ROOT, "trader-exit", "SKILL.md"), encoding="utf-8") as fh:
             text = fh.read()

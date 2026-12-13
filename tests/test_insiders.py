@@ -188,6 +188,15 @@ class CompanyMatching(unittest.TestCase):
         self.assertEqual([r["company"] for r in ins.filter_filings(rows, symbols=["VOLTAS"])],
                          ["Voltas Limited"])
 
+        # Built-in NSE blue-chip fallback resolves TCS, SBIN, and LT even when universe.txt is absent
+        _, default_n2s = ins.universe_maps(os.path.join(IDIR, "does-not-exist.txt"))
+        rss_blue = ("<rss><channel>"
+                    "<item><title>Tata Consultancy Services Limited</title><description>x</description><link>a</link></item>"
+                    "<item><title>Larsen &amp; Toubro Limited</title><description>x</description><link>b</link></item>"
+                    "</channel></rss>").encode("utf-8")
+        rows_blue = ins.parse_disclosure_rss(rss_blue, "pit", default_n2s)
+        self.assertEqual([r["symbol"] for r in ins.filter_filings(rows_blue, symbols=["TCS", "LT"])], ["TCS", "LT"])
+
 
 if __name__ == "__main__":
     unittest.main()

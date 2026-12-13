@@ -55,8 +55,8 @@ into a warning for an exit, never a BLOCK.
 
 | check | blocks when |
 | --- | --- |
-| format | non-NSE exchange, missing `tradingsymbol`, fractional/invalid `quantity`, invalid `product` (`MIS`/`CNC`), `order_type` (`MARKET`/`LIMIT`/`SL`/`SL-M`), `validity` (`DAY`/`IOC`), missing `price`/`trigger_price` |
-| asset | NSE F&O derivative symbols (`NIFTY26DEC25000CE`, `RELIANCE26DECFUT`) while `allow_options` is false; non-NSE symbols |
+| format | non-NSE/BSE exchange (or `NFO`/`BFO` without `allow_options`), missing `tradingsymbol`, fractional/invalid `quantity`, invalid `product` (`MIS`/`CNC`/`NRML`), `order_type` (`MARKET`/`LIMIT`/`SL`/`SL-M`), `validity` (`DAY`/`IOC`/`TTL`), missing `price`/`trigger_price`, or off-tick NSE price/trigger (use `tick_sizes` in config when NSE's monthly tick differs) |
+| asset | NSE F&O derivative symbols (`NIFTY26DEC25000CE`, `IDEA26D178CE`, `RELIANCE26DECFUT`) or `NFO`/`BFO` exchange while `allow_options` is false; non-NSE symbols |
 | short | selling more than held (`allow_short` false); a `CNC` (delivery) short is always blocked, only `MIS` can short |
 | blocked | (entries) symbol on `blocked` list |
 | size | (entries) under `min_order_inr` or over `max_order_inr` |
@@ -64,11 +64,11 @@ into a warning for an exit, never a BLOCK.
 | cash | (entries) dips into `cash_buffer_pct` or requires margin (`allow_margin` false) |
 | stop | (entries) missing stop while `require_stop` is true, stop on wrong side of entry, or SL limit on wrong side of trigger |
 | loss | (entries) conditional worst-fill loss `qty x abs(entry - sl_limit)` over `max_loss_per_trade_inr` (also warns if net loss incl. Indian charges exceeds limit; notes non-fill risk on gaps/circuit locks) |
-| price | (entries) `MARKET` entry without a fresh (<15m) quote or same-day plan entry (stale quotes are never used to approve new market entries) |
+| price | (entries) `MARKET` entry without a fresh (<15m) quote or recent (<15m) same-day `plan.entry_time` (stale quotes and old morning triggers are never used to approve new market entries) |
 | reward:risk | (entries) gross R:R under `min_reward_risk` (also warns if net R:R after exact Indian charges drops below minimum) |
-| daily loss | (entries) today's entries' max loss + this order over `max_daily_loss_inr` |
-| trades / orders | (entries) exceeds `max_trades_per_day` or `max_orders_per_day` |
-| window | (entries) outside `09:30-15:00 IST` (config), at or after `flat_by` (15:15 IST; warns in the 15 minutes before), or NSE closed (weekend / 2026-2027 NSE holiday) |
+| daily loss | (entries) remaining open entry risk + net realized intraday loss from fills + this order over `max_daily_loss_inr` |
+| trades / orders | (entries) exceeds `max_trades_per_day` or `max_orders_per_day` (unfilled orders recorded `cancelled` release their slot) |
+| window | (entries) outside `09:30-15:00 IST` (config), at or after `flat_by` (15:15 IST; warns in the 15 minutes before), or NSE closed (weekend unless `special_sessions` such as Union Budget Sunday `2026-02-01`, 2026-2027 NSE holidays incl. `2026-01-15`, or `extra_holidays`) |
 | duplicate | (entries) same symbol + side twice in batch or already placed today |
 
 ## NSE Market-Structure & SEBI 2026 Compliance Guardrails

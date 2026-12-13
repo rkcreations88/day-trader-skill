@@ -182,6 +182,38 @@ class CompanyMatching(unittest.TestCase):
         self.assertEqual(news._match_nse_symbol("State Bank of India", "", "", watch), ["SBIN"])
         self.assertEqual(news._match_nse_symbol("Reliance Industries Ltd.", "", "", watch), ["RELIANCE"])
 
+    def test_word_tickers_do_not_false_match_descriptions_and_lt_matches_without_universe(self):
+        # OIL / IDEA / FACT must not match ONGC's free-text announcement mentioning "crude oil", "idea", "fact"
+        watch = {"OIL": None, "IDEA": None, "FACT": None, "LT": None}
+        self.assertEqual(news._match_nse_symbol(
+            "Oil and Natural Gas Corporation Limited",
+            "Crude oil output rose; good idea in fact",
+            "https://nsearchives.nseindia.com/corporate/ONGC_1.pdf",
+            watch,
+        ), [])
+        # Two-letter Nifty 50 ticker LT matches Larsen & Toubro Limited even without universe.txt
+        self.assertEqual(news._match_nse_symbol("Larsen & Toubro Limited", "Order win", "", watch), ["LT"])
+
+    def test_unshown_items_outside_hours_stay_unseen_when_window_widens(self):
+        with tempfile.TemporaryDirectory() as d:
+            st_file = os.path.join(d, "news_state.json")
+            xml_dir = os.path.join(d, "fix")
+            os.makedirs(xml_dir)
+            with open(os.path.join(xml_dir, "yahoo-RELIANCE.xml"), "w", encoding="utf-8") as fh:
+                fh.write('<rss version="2.0"><channel><item><title>20h old</title>'
+                         '<link>https://example/20h</link><guid>g20</guid>'
+                         '<pubDate>Thu, 10 Dec 2026 08:30:00 +0000</pubDate>'
+                         '<description>d</description></item></channel></rss>')
+            base = ["--offline", xml_dir, "--state", st_file, "--now", NOW, "--no-nse", "--no-moves",
+                    "--tickers", "RELIANCE"]
+            # 6h check finds nothing and must not mark the 20h item as seen
+            c6, _, _ = run(base + ["--hours", "6"])
+            self.assertEqual(c6, 1)
+            # Widening to 48h surfaces the 20h item as new (exit 0)
+            c48, out48, _ = run(base + ["--hours", "48"])
+            self.assertEqual(c48, 0)
+            self.assertIn("20h old", out48)
+
 
 if __name__ == "__main__":
     unittest.main()

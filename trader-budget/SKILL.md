@@ -64,9 +64,9 @@ loss at stop (gross loss + charges)**, and **net R:R after charges**.
 | limit | shares |
 | --- | --- |
 | max loss | `max_loss_per_trade_inr` / worst SL-limit risk a share (`entry minus sl_limit`, conditional on the SL filling) |
-| position cap | budget x `max_position_pct` / entry |
+| position cap | (account equity x `max_position_pct` minus existing holding in the symbol) / entry |
 | max order | `max_order_inr` / entry |
-| cash | (budget minus cash buffer) / entry, capped by `trader/portfolio.json` cash |
+| cash | (cash minus `cash_buffer_pct` of total account equity) / entry, aligned with `trader/portfolio.json` and `trader-risk` |
 
 NSE cash equities trade in whole shares only (`fractional: false`). Note that
 on NSE `MIS`, stop-loss (`SL`) and target (`LIMIT`) exit legs are separate

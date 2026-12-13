@@ -96,15 +96,84 @@ class FactsError(Exception):
 
 def normalize_symbol(sym):
     s = (sym or "").strip().upper()
-    if s.startswith("NSE:"):
-        s = s[4:]
+    for pfx in ("NSE:", "BSE:", "NFO:", "BFO:"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
     if s.endswith(".NS") or s.endswith(".BO"):
         s = s[:-3]
     return s
 
 
+DEFAULT_NSE_NAMES = {
+    "ADANIENT": "Adani Enterprises Limited",
+    "ADANIPORTS": "Adani Ports and Special Economic Zone Limited",
+    "APOLLOHOSP": "Apollo Hospitals Enterprise Limited",
+    "ASIANPAINT": "Asian Paints Limited",
+    "AXISBANK": "Axis Bank Limited",
+    "BAJAJ-AUTO": "Bajaj Auto Limited",
+    "BAJAJFINSV": "Bajaj Finserv Limited",
+    "BAJFINANCE": "Bajaj Finance Limited",
+    "BEL": "Bharat Electronics Limited",
+    "BHARTIARTL": "Bharti Airtel Limited",
+    "BPCL": "Bharat Petroleum Corporation Limited",
+    "BRITANNIA": "Britannia Industries Limited",
+    "CAMPUS": "Campus Activewear Limited",
+    "CIPLA": "Cipla Limited",
+    "CLEAN": "Clean Science and Technology Limited",
+    "COALINDIA": "Coal India Limited",
+    "DRREDDY": "Dr. Reddy's Laboratories Limited",
+    "EICHERMOT": "Eicher Motors Limited",
+    "FACT": "The Fertilisers and Chemicals Travancore Limited",
+    "GRASIM": "Grasim Industries Limited",
+    "HAL": "Hindustan Aeronautics Limited",
+    "HCLTECH": "HCL Technologies Limited",
+    "HDFCBANK": "HDFC Bank Limited",
+    "HDFCLIFE": "HDFC Life Insurance Company Limited",
+    "HEROMOTOCO": "Hero MotoCorp Limited",
+    "HINDALCO": "Hindalco Industries Limited",
+    "HINDUNILVR": "Hindustan Unilever Limited",
+    "ICICIBANK": "ICICI Bank Limited",
+    "IDEA": "Vodafone Idea Limited",
+    "INDUSINDBK": "IndusInd Bank Limited",
+    "INFY": "Infosys Limited",
+    "ITC": "ITC Limited",
+    "JSWSTEEL": "JSW Steel Limited",
+    "KOTAKBANK": "Kotak Mahindra Bank Limited",
+    "LT": "Larsen & Toubro Limited",
+    "M&M": "Mahindra & Mahindra Limited",
+    "MARUTI": "Maruti Suzuki India Limited",
+    "NESTLEIND": "Nestle India Limited",
+    "NTPC": "NTPC Limited",
+    "OIL": "Oil India Limited",
+    "ONGC": "Oil and Natural Gas Corporation Limited",
+    "POWERGRID": "Power Grid Corporation of India Limited",
+    "RELIANCE": "Reliance Industries Limited",
+    "ROUTE": "Route Mobile Limited",
+    "SBILIFE": "SBI Life Insurance Company Limited",
+    "SBIN": "State Bank of India",
+    "SHRIRAMFIN": "Shriram Finance Limited",
+    "STAR": "Strides Pharma Science Limited",
+    "SUNPHARMA": "Sun Pharmaceutical Industries Limited",
+    "TATACONSUM": "Tata Consumer Products Limited",
+    "TATAMOTORS": "Tata Motors Limited",
+    "TATASTEEL": "Tata Steel Limited",
+    "TCS": "Tata Consultancy Services Limited",
+    "TECHM": "Tech Mahindra Limited",
+    "TITAN": "Titan Company Limited",
+    "TRENT": "Trent Limited",
+    "ULTRACEMCO": "UltraTech Cement Limited",
+    "WIPRO": "Wipro Limited",
+}
+_WORD_TICKERS = {
+    "OIL", "IDEA", "FACT", "CLEAN", "STAR", "ROUTE", "CAMPUS", "FOCUS", "TRUST",
+    "POWER", "GLOBAL", "UNITED", "FINE", "GREEN", "HAPPY", "HOME", "TEAM", "MARKS",
+    "PAGE", "METRO", "INDIA", "BANK", "CORP", "CAPITAL",
+}
+
+
 def universe_names(path="trader/universe.txt"):
-    out = {}
+    out = dict(DEFAULT_NSE_NAMES)
     if path and os.path.isfile(path):
         with open(path, encoding="utf-8", errors="replace") as fh:
             for ln in fh:
@@ -259,21 +328,54 @@ def margin(part, whole):
     return round(100.0 * part / whole, 1)
 
 
+def _pick_series_with_source(series_map, keys):
+    merged, src, used = {}, {}, []
+    for k in keys:
+        pts = series_map.get(k) or {}
+        if not pts:
+            continue
+        added = False
+        for dt, val in pts.items():
+            if dt not in merged:
+                merged[dt] = val
+                src[dt] = k
+                added = True
+        if added:
+            used.append(k)
+    return merged, src, used
+
+
+def _consistent_ttm(candidates, latest_end):
+    """Return 4-quarter sum only when a single consistent series covers 4 quarters ending at latest_end."""
+    for pts in candidates:
+        if not pts:
+            continue
+        last4 = sorted(d for d in pts if d <= latest_end)[-4:]
+        if len(last4) == 4 and last4[-1] == latest_end and (_date(last4[-1]) - _date(last4[0])).days < 320:
+            return sum(pts[e] for e in last4)
+    return None
+
+
 def analyse(doc, symbol, quarters=6, name=None):
     """Build quarterly table, TTM totals, margins and YoY growth in INR."""
     series_map, currency = extract_series(doc)
-    rev, rev_used = _pick_series(series_map, ("quarterlyOperatingRevenue", "quarterlyTotalRevenue"))
-    cor, _ = _pick_series(series_map, ("quarterlyCostOfRevenue",))
-    gp_s, _ = _pick_series(series_map, ("quarterlyGrossProfit",))
-    oi_s, _ = _pick_series(series_map, ("quarterlyOperatingIncome",))
-    ni_s, ni_used = _pick_series(series_map, ("quarterlyNetIncome", "quarterlyNetIncomeCommonStockholders"))
-    eps_s, _ = _pick_series(series_map, ("quarterlyDilutedEPS", "quarterlyBasicEPS"))
-    shares_s, _ = _pick_series(series_map, ("quarterlyDilutedAverageShares",))
+    rev_keys = ("quarterlyOperatingRevenue", "quarterlyTotalRevenue")
+    ni_keys = ("quarterlyNetIncome", "quarterlyNetIncomeCommonStockholders")
+    rev, rev_src, rev_used = _pick_series_with_source(series_map, rev_keys)
+    cor, _, _ = _pick_series_with_source(series_map, ("quarterlyCostOfRevenue",))
+    gp_s, _, _ = _pick_series_with_source(series_map, ("quarterlyGrossProfit",))
+    oi_s, _, _ = _pick_series_with_source(series_map, ("quarterlyOperatingIncome",))
+    ni_s, ni_src, ni_used = _pick_series_with_source(series_map, ni_keys)
+    dil_eps = dict(series_map.get("quarterlyDilutedEPS") or {})
+    bas_eps = dict(series_map.get("quarterlyBasicEPS") or {})
+    shares_s, _, _ = _pick_series_with_source(series_map, ("quarterlyDilutedAverageShares",))
 
-    # Derive EPS if net income and diluted share count exist
+    # Derive diluted EPS when net income and diluted share count exist (consistent with diluted EPS)
     for dt, ni in ni_s.items():
-        if dt not in eps_s and dt in shares_s and shares_s[dt] > 0:
-            eps_s[dt] = ni / shares_s[dt]
+        if dt not in dil_eps and dt in shares_s and shares_s[dt] > 0:
+            dil_eps[dt] = ni / shares_s[dt]
+    eps_s, eps_src, _ = _pick_series_with_source(
+        {"diluted": dil_eps, "basic": bas_eps}, ("diluted", "basic"))
 
     if not rev and not ni_s:
         raise FactsError("no quarterly revenue or net income found for %s" % symbol)
@@ -288,9 +390,10 @@ def analyse(doc, symbol, quarters=6, name=None):
         oi = oi_s.get(end)
         ni = ni_s.get(end)
         eps = eps_s.get(end)
-        prior_r = _yoy_match(rev, end)
-        prior_ni = _yoy_match(ni_s, end)
-        prior_eps = _yoy_match(eps_s, end)
+        prior_r = _yoy_match(series_map.get(rev_src[end]) or {}, end) if end in rev_src else None
+        prior_ni = _yoy_match(series_map.get(ni_src[end]) or {}, end) if end in ni_src else None
+        eps_pool = dil_eps if eps_src.get(end) == "diluted" else (bas_eps if eps_src.get(end) == "basic" else {})
+        prior_eps = _yoy_match(eps_pool, end) if eps is not None else None
         rows.append({
             "end": end,
             "fiscal": indian_fiscal(end),
@@ -307,13 +410,17 @@ def analyse(doc, symbol, quarters=6, name=None):
             "eps_yoy": pct(eps, prior_eps),
         })
 
+    latest_end = ends[0]
     ttm = {}
-    for key, src_s in (("revenue", rev), ("net_income", ni_s), ("eps_diluted", eps_s)):
-        last4 = sorted(src_s)[-4:]
-        if len(last4) == 4 and (_date(last4[-1]) - _date(last4[0])).days < 320:
-            ttm[key] = sum(src_s[e] for e in last4)
-    if "eps_diluted" in ttm:
-        ttm["eps_diluted"] = round(ttm["eps_diluted"], 2)
+    rev_ttm = _consistent_ttm([series_map.get(k) for k in rev_keys], latest_end)
+    if rev_ttm is not None:
+        ttm["revenue"] = rev_ttm
+    ni_ttm = _consistent_ttm([series_map.get(k) for k in ni_keys], latest_end)
+    if ni_ttm is not None:
+        ttm["net_income"] = ni_ttm
+    eps_ttm = _consistent_ttm([dil_eps, bas_eps], latest_end)
+    if eps_ttm is not None:
+        ttm["eps_diluted"] = round(eps_ttm, 2)
 
     # Also record latest annual figures if available (helpful when quarterly history is short, e.g. banks)
     ann_rev, _ = _pick_series(series_map, ("annualOperatingRevenue", "annualTotalRevenue"))
@@ -424,16 +531,19 @@ def _norm_company(text):
 
 
 def _rss_matches(title, desc, link, sym, company_name):
+    link_up = (link or "").upper()
     fname = os.path.basename(urllib.parse.urlparse(link or "").path).upper()
-    if fname.startswith(sym + "_") or ("/" + sym + "_") in (link or "").upper():
+    if fname.startswith(sym + "_") or ("/" + sym + "_") in link_up:
         return True
-    if company_name:
-        cn = _norm_company(company_name)
-        tn = _norm_company(title)
-        if cn and cn == tn:
-            return True
-    hay = ("%s %s" % (title or "", desc or "")).upper()
-    return len(sym) >= 3 and bool(re.search(r"(?<![A-Z0-9])%s(?![A-Z0-9])" % re.escape(sym), hay))
+    title_norm = _norm_company(title)
+    eff_name = company_name or DEFAULT_NSE_NAMES.get(sym)
+    if eff_name:
+        cn = _norm_company(eff_name)
+        return bool(cn and cn == title_norm)
+    if title_norm and title_norm == sym.lower():
+        return True
+    return len(sym) >= 4 and sym not in _WORD_TICKERS and bool(
+        re.search(r"(?<![A-Z0-9&-])%s(?![A-Z0-9&-])" % re.escape(sym), (title or "").upper()))
 
 
 def parse_nse_feed(data, sym, company_name):
@@ -615,7 +725,7 @@ def main(argv=None):
         if folder:
             os.makedirs(folder, exist_ok=True)
         with open(args.metrics, "w", encoding="utf-8") as fh:
-            json.dump({"as_of": _dt.date.today().isoformat(), "exchange": "NSE", "currency": "INR",
+            json.dump({"as_of": today.isoformat(), "exchange": "NSE", "currency": "INR",
                        "companies": sorted(existing.values(), key=lambda r: r.get("symbol") or r.get("ticker") or "")},
                       fh, indent=2)
             fh.write("\n")

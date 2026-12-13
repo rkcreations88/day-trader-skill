@@ -72,7 +72,8 @@ DEFAULTS = {"no_entries_before": "09:30", "no_entries_after": "15:00"}
 EPOCH = datetime.datetime(1970, 1, 1)
 IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
 
-NSE_HOLIDAYS = {
+_FALLBACK_HOLIDAYS = {
+    "2026-01-15": "Municipal Corporation Election - Maharashtra",
     "2026-01-26": "Republic Day",
     "2026-03-03": "Holi",
     "2026-03-26": "Shri Ram Navami",
@@ -102,7 +103,26 @@ NSE_HOLIDAYS = {
     "2027-10-29": "Diwali Laxmi Pujan (Muhurat session only)",
     "2027-11-15": "Prakash Gurpurb Sri Guru Nanak Dev (provisional)",
 }
-CALENDAR_YEARS = (2026, 2027)
+_FALLBACK_SPECIAL_SESSIONS = {
+    "2026-02-01": {"name": "Union Budget special live session", "open": "09:15", "close": "15:30"},
+}
+
+
+def _load_nse_calendar():
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "trader-risk", "nse_calendar.json")
+    try:
+        with open(p, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        return (
+            tuple(doc.get("years") or (2026, 2027)),
+            dict(doc.get("holidays") or _FALLBACK_HOLIDAYS),
+            dict(doc.get("special_sessions") or _FALLBACK_SPECIAL_SESSIONS),
+        )
+    except (OSError, ValueError, TypeError):
+        return (2026, 2027), dict(_FALLBACK_HOLIDAYS), dict(_FALLBACK_SPECIAL_SESSIONS)
+
+
+CALENDAR_YEARS, NSE_HOLIDAYS, NSE_SPECIAL_SESSIONS = _load_nse_calendar()
 OPEN = datetime.time(9, 15)
 CLOSE = datetime.time(15, 30)
 
@@ -180,29 +200,64 @@ def ampm(t):
     return "%d:%02d %s" % (h, t.minute, "AM" if t.hour < 12 else "PM")
 
 
-def trading_day(d):
-    """(is_trading_day, reason). Weekends and the NSE holiday list."""
+def _cfg_holidays(cfg):
+    raw = (cfg or {}).get("extra_holidays")
+    if isinstance(raw, dict):
+        return {str(k).strip(): str(v or "custom holiday") for k, v in raw.items() if str(k).strip()}
+    if isinstance(raw, list):
+        return {str(x).strip(): "custom holiday" for x in raw if str(x).strip()}
+    return {}
+
+
+def _cfg_special_sessions(cfg):
+    out = dict(NSE_SPECIAL_SESSIONS)
+    raw = (cfg or {}).get("special_sessions")
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if str(k).strip():
+                out[str(k).strip()] = v if isinstance(v, dict) else {"name": str(v or "special session")}
+    elif isinstance(raw, list):
+        for x in raw:
+            if str(x).strip():
+                out[str(x).strip()] = {"name": "special session"}
+    return out
+
+
+def trading_day(d, cfg=None):
+    """(is_trading_day, reason). Weekends, NSE holidays, and special sessions."""
+    iso_d = d.isoformat()
+    specials = _cfg_special_sessions(cfg)
+    if iso_d in specials:
+        sp = specials[iso_d]
+        return True, (sp.get("name") or "") if isinstance(sp, dict) else str(sp)
+    extra = _cfg_holidays(cfg)
+    if iso_d in extra:
+        return False, "NSE holiday: " + extra[iso_d]
     if d.weekday() >= 5:
         return False, "weekend"
-    name = NSE_HOLIDAYS.get(d.isoformat())
+    name = NSE_HOLIDAYS.get(iso_d)
     if name:
         return False, "NSE holiday: " + name
     return True, ""
 
 
-def session(d):
+def session(d, cfg=None):
     """(open_time, close_time) in IST, or None if closed all day."""
-    ok, _ = trading_day(d)
+    ok, _ = trading_day(d, cfg)
     if not ok:
         return None
+    sp = _cfg_special_sessions(cfg).get(d.isoformat())
+    if isinstance(sp, dict) and sp.get("open") and sp.get("close"):
+        return parse_hhmm(sp["open"], "special_sessions.open"), parse_hhmm(sp["close"], "special_sessions.close")
     return OPEN, CLOSE
 
 
-def next_open(d):
+def next_open(d, cfg=None):
     nd = d + datetime.timedelta(days=1)
     for _ in range(15):
-        if session(nd):
-            return "%s 09:15" % nd.isoformat()
+        s = session(nd, cfg)
+        if s:
+            return "%s %s" % (nd.isoformat(), hm(s[0]))
         nd += datetime.timedelta(days=1)
     return None
 
@@ -211,8 +266,10 @@ def next_open(d):
 
 def normalize_symbol(sym):
     s = (sym or "").strip().upper()
-    if s.startswith("NSE:"):
-        s = s[4:]
+    for pfx in ("NSE:", "BSE:", "NFO:", "BFO:"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
     if s.endswith(".NS") or s.endswith(".BO"):
         s = s[:-3]
     return s
@@ -381,6 +438,9 @@ def read_config(path):
         for k in DEFAULTS:
             if doc.get(k):
                 cfg[k] = doc[k]
+        for k in ("extra_holidays", "special_sessions"):
+            if doc.get(k) is not None:
+                cfg[k] = doc[k]
     for k in DEFAULTS:
         parse_hhmm(cfg[k], k)
     return cfg
@@ -422,12 +482,12 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
            "prev_close": chart.get("prev_close"), "calendar_known": day.year in CALENDAR_YEARS, "_bars": []}
     dt = chart.get("data_time")
     res["data_time"] = to_ist(utc_of(dt)).strftime("%Y-%m-%d %H:%M:%S") if dt else None
-    ok, why = trading_day(day)
+    ok, why = trading_day(day, cfg)
     if not ok:
         res.update(status="no-data", phase="closed", reason="NSE is closed today (%s)" % why,
-                   next_open=next_open(day))
+                   next_open=next_open(day, cfg))
         return res
-    o, c = session(day)
+    o, c = session(day, cfg)
     open_dt = datetime.datetime.combine(day, o)
     close_dt = datetime.datetime.combine(day, c)
     before = datetime.datetime.combine(day, parse_hhmm(cfg["no_entries_before"], "no_entries_before"))
@@ -714,9 +774,10 @@ def watch_loop(provider, clock, sleep, emit, opts, every=30, until=None, max_err
             continue
         local = to_ist(now)
         day = local.date()
-        s = session(day)
+        w_cfg = opts.get("cfg")
+        s = session(day, w_cfg)
         if not s:
-            emit("%s: NSE closed today (%s). Nothing to watch." % (day.isoformat(), trading_day(day)[1]))
+            emit("%s: NSE closed today (%s). Nothing to watch." % (day.isoformat(), trading_day(day, w_cfg)[1]))
             return 1, None
         open_dt = datetime.datetime.combine(day, s[0])
         close_dt = datetime.datetime.combine(day, s[1])

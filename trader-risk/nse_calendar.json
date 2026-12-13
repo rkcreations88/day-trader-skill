@@ -1,0 +1,41 @@
+{
+  "years": [2026, 2027],
+  "holidays": {
+    "2026-01-15": "Municipal Corporation Election - Maharashtra",
+    "2026-01-26": "Republic Day",
+    "2026-03-03": "Holi",
+    "2026-03-26": "Shri Ram Navami",
+    "2026-03-31": "Shri Mahavir Jayanti",
+    "2026-04-03": "Good Friday",
+    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2026-05-01": "Maharashtra Day",
+    "2026-05-28": "Bakri Id",
+    "2026-06-26": "Muharram",
+    "2026-09-14": "Ganesh Chaturthi",
+    "2026-10-02": "Mahatma Gandhi Jayanti",
+    "2026-10-20": "Dussehra",
+    "2026-11-10": "Diwali Balipratipada",
+    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
+    "2026-12-25": "Christmas",
+    "2027-01-26": "Republic Day",
+    "2027-03-10": "Id-Ul-Fitr (provisional)",
+    "2027-03-22": "Holi",
+    "2027-03-26": "Good Friday",
+    "2027-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
+    "2027-04-15": "Shri Ram Navami (provisional)",
+    "2027-04-19": "Shri Mahavir Jayanti (provisional)",
+    "2027-05-17": "Bakri Id (provisional)",
+    "2027-06-15": "Muharram (provisional)",
+    "2027-09-03": "Ganesh Chaturthi (provisional)",
+    "2027-10-11": "Dussehra (provisional)",
+    "2027-10-29": "Diwali Laxmi Pujan (Muhurat session only)",
+    "2027-11-15": "Prakash Gurpurb Sri Guru Nanak Dev (provisional)"
+  },
+  "special_sessions": {
+    "2026-02-01": {
+      "name": "Union Budget special live session",
+      "open": "09:15",
+      "close": "15:30"
+    }
+  }
+}

@@ -57,7 +57,8 @@ YAHOO_HOSTS = ("query2.finance.yahoo.com", "query1.finance.yahoo.com")
 HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
 
-NSE_HOLIDAYS = {
+_FALLBACK_HOLIDAYS = {
+    "2026-01-15": "Municipal Corporation Election - Maharashtra",
     "2026-01-26": "Republic Day",
     "2026-03-03": "Holi",
     "2026-03-26": "Shri Ram Navami",
@@ -87,7 +88,26 @@ NSE_HOLIDAYS = {
     "2027-10-29": "Diwali Laxmi Pujan (Muhurat session only)",
     "2027-11-15": "Prakash Gurpurb Sri Guru Nanak Dev (provisional)",
 }
-CALENDAR_YEARS = (2026, 2027)
+_FALLBACK_SPECIAL_SESSIONS = {
+    "2026-02-01": {"name": "Union Budget special live session", "open": "09:15", "close": "15:30"},
+}
+
+
+def _load_nse_calendar():
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "trader-risk", "nse_calendar.json")
+    try:
+        with open(p, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        return (
+            tuple(doc.get("years") or (2026, 2027)),
+            dict(doc.get("holidays") or _FALLBACK_HOLIDAYS),
+            dict(doc.get("special_sessions") or _FALLBACK_SPECIAL_SESSIONS),
+        )
+    except (OSError, ValueError, TypeError):
+        return (2026, 2027), dict(_FALLBACK_HOLIDAYS), dict(_FALLBACK_SPECIAL_SESSIONS)
+
+
+CALENDAR_YEARS, NSE_HOLIDAYS, NSE_SPECIAL_SESSIONS = _load_nse_calendar()
 OPEN = datetime.time(9, 15)
 CLOSE = datetime.time(15, 30)
 
@@ -123,32 +143,68 @@ def parse_now(text):
     return (dt - dt.utcoffset()).replace(tzinfo=None)
 
 
-def trading_day(d):
-    """(is_trading_day, reason). Weekends and the NSE holiday list."""
+def _cfg_holidays(cfg):
+    raw = (cfg or {}).get("extra_holidays")
+    if isinstance(raw, dict):
+        return {str(k).strip(): str(v or "custom holiday") for k, v in raw.items() if str(k).strip()}
+    if isinstance(raw, list):
+        return {str(x).strip(): "custom holiday" for x in raw if str(x).strip()}
+    return {}
+
+
+def _cfg_special_sessions(cfg):
+    out = dict(NSE_SPECIAL_SESSIONS)
+    raw = (cfg or {}).get("special_sessions")
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if str(k).strip():
+                out[str(k).strip()] = v if isinstance(v, dict) else {"name": str(v or "special session")}
+    elif isinstance(raw, list):
+        for x in raw:
+            if str(x).strip():
+                out[str(x).strip()] = {"name": "special session"}
+    return out
+
+
+def trading_day(d, cfg=None):
+    """(is_trading_day, reason). Weekends, NSE holidays, and special sessions."""
+    iso_d = d.isoformat()
+    specials = _cfg_special_sessions(cfg)
+    if iso_d in specials:
+        sp = specials[iso_d]
+        return True, (sp.get("name") or "") if isinstance(sp, dict) else str(sp)
+    extra = _cfg_holidays(cfg)
+    if iso_d in extra:
+        return False, "NSE holiday: " + extra[iso_d]
     if d.weekday() >= 5:
         return False, "weekend"
-    name = NSE_HOLIDAYS.get(d.isoformat())
+    name = NSE_HOLIDAYS.get(iso_d)
     if name:
         return False, "NSE holiday: " + name
     return True, ""
 
 
-def session(d):
+def session(d, cfg=None):
     """(open_time, close_time) in IST, or None if closed all day."""
-    ok, _ = trading_day(d)
+    ok, _ = trading_day(d, cfg)
     if not ok:
         return None
+    sp = _cfg_special_sessions(cfg).get(d.isoformat())
+    if isinstance(sp, dict) and sp.get("open") and sp.get("close"):
+        o_t, c_t = _hhmm(sp["open"]), _hhmm(sp["close"])
+        if o_t and c_t:
+            return o_t, c_t
     return OPEN, CLOSE
 
 
-def market_status(now_utc):
+def market_status(now_utc, cfg=None):
     local = to_ist(now_utc)
     d = local.date()
-    ok, reason = trading_day(d)
+    ok, reason = trading_day(d, cfg)
     st = {"now_ist": local.strftime("%Y-%m-%d %H:%M"), "date": d.isoformat(),
           "weekday": local.strftime("%A"), "exchange": "NSE",
           "calendar_known": d.year in CALENDAR_YEARS, "open": False, "reason": reason}
-    s = session(d)
+    s = session(d, cfg)
     if s:
         o, c = s
         st["opens"], st["closes"] = o.strftime("%H:%M"), c.strftime("%H:%M")
@@ -161,8 +217,9 @@ def market_status(now_utc):
             st["reason"] = "after the close"
     nd = d if (s and local.time() < s[0]) else d + datetime.timedelta(days=1)
     for _ in range(15):
-        if session(nd):
-            st["next_open"] = "%s 09:15" % nd.isoformat()
+        ns = session(nd, cfg)
+        if ns:
+            st["next_open"] = "%s %s" % (nd.isoformat(), ns[0].strftime("%H:%M"))
             break
         nd += datetime.timedelta(days=1)
     return st
@@ -172,8 +229,10 @@ def market_status(now_utc):
 
 def normalize_symbol(sym):
     s = (sym or "").strip().upper()
-    if s.startswith("NSE:"):
-        s = s[4:]
+    for pfx in ("NSE:", "BSE:", "NFO:", "BFO:"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
     if s.endswith(".NS") or s.endswith(".BO"):
         s = s[:-3]
     return s
@@ -375,6 +434,25 @@ def ring_time(rule, status):
     return _hhmm(rule.get("at"))
 
 
+def _quote_is_current_session(q, status, local):
+    """True only after today's NSE open and when quote timestamp (if present) belongs to today's session."""
+    opens_t = _hhmm(status.get("opens"))
+    if opens_t is None or local.time() < opens_t:
+        return False
+    qt = (q or {}).get("time")
+    if not qt:
+        return True
+    try:
+        dt = datetime.datetime.fromisoformat(str(qt).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = (dt - dt.utcoffset()).replace(tzinfo=None)
+        q_ist = to_ist(dt)
+    except ValueError:
+        return False
+    session_start = datetime.datetime.combine(datetime.date.fromisoformat(status["date"]), opens_t)
+    return q_ist >= session_start
+
+
 def evaluate(rules, quotes, status, state, now_utc):
     """Pure function. Returns (rings, new_state). Each ring: {id, symbol, message}."""
     state = json.loads(json.dumps(state or {}))
@@ -412,7 +490,7 @@ def evaluate(rules, quotes, status, state, now_utc):
             continue
         sym = normalize_symbol(r["symbol"])
         q = quotes.get(sym)
-        if not q:
+        if not q or not _quote_is_current_session(q, status, local):
             continue
         p = q["price"]
         if typ in ("above", "below"):
@@ -492,7 +570,8 @@ def _dedupe(items):
 
 
 def cmd_clock(a):
-    st = market_status(parse_now(a.now))
+    cfg = _read(getattr(a, "config", None), {}) or {}
+    st = market_status(parse_now(a.now), cfg=cfg)
     if a.json:
         print(json.dumps(st, indent=2))
     else:
@@ -539,7 +618,8 @@ def cmd_check(a):
         raise AlertError("no rules in %s: add some with alerts.py add --from-plan" % a.rules)
     rules = doc["rules"]
     now = parse_now(a.now)
-    status = market_status(now)
+    cfg = _read(getattr(a, "config", None), {}) or {}
+    status = market_status(now, cfg=cfg)
     watched = [r for r in rules if active(r, status["date"])]
     syms = _dedupe([normalize_symbol(str(r.get("symbol", ""))) for r in watched if r.get("type") not in NO_QUOTE])
     quotes, errors = (get_quotes(syms, a.source, a.offline) if syms else ({}, []))
@@ -674,6 +754,7 @@ def main(argv=None):
 
     p = sub.add_parser("clock", help="is NSE open?")
     p.add_argument("--now")
+    p.add_argument("--config", default="trader/config.json")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("quote", help="latest delayed NSE quotes")
     net(p)
@@ -687,6 +768,7 @@ def main(argv=None):
     net(p)
     p.add_argument("--rules", default="trader/alerts.json")
     p.add_argument("--state", default="trader/state/alerts.json")
+    p.add_argument("--config", default="trader/config.json")
     p.add_argument("--prices-out", default="trader/prices.json")
     p.add_argument("--no-write", action="store_true")
     p = sub.add_parser("add", help="add a rule")

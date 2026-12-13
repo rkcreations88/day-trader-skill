@@ -34,6 +34,7 @@ import argparse
 import datetime
 import hashlib
 import json
+import math
 import os
 import re
 import sys
@@ -53,7 +54,8 @@ RISK_DEFAULTS = {
     "broker": "kite", "paper": True, "blocked": [], "allow_options": False,
     "allow_margin": False, "allow_short": False,
 }
-NSE_HOLIDAYS = {
+_FALLBACK_HOLIDAYS = {
+    "2026-01-15": "Municipal Corporation Election - Maharashtra",
     "2026-01-26": "Republic Day", "2026-03-03": "Holi", "2026-03-26": "Shri Ram Navami",
     "2026-03-31": "Shri Mahavir Jayanti", "2026-04-03": "Good Friday",
     "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti", "2026-05-01": "Maharashtra Day",
@@ -69,6 +71,27 @@ NSE_HOLIDAYS = {
     "2027-10-29": "Diwali Laxmi Pujan (Muhurat session only)",
     "2027-11-15": "Prakash Gurpurb Sri Guru Nanak Dev (provisional)",
 }
+_FALLBACK_SPECIAL_SESSIONS = {
+    "2026-02-01": {"name": "Union Budget special live session", "open": "09:15", "close": "15:30"},
+}
+
+
+def _load_nse_calendar():
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "trader-risk", "nse_calendar.json")
+    try:
+        with open(p, encoding="utf-8") as fh:
+            doc = json.load(fh)
+        return (
+            dict(doc.get("holidays") or _FALLBACK_HOLIDAYS),
+            dict(doc.get("special_sessions") or _FALLBACK_SPECIAL_SESSIONS),
+        )
+    except (OSError, ValueError, TypeError):
+        return dict(_FALLBACK_HOLIDAYS), dict(_FALLBACK_SPECIAL_SESSIONS)
+
+
+NSE_HOLIDAYS, NSE_SPECIAL_SESSIONS = _load_nse_calendar()
+TXN_RATE = {"NSE": 0.0000307, "BSE": 0.0000375}
+DP_CHARGE_INR = 15.34
 RISK_MAX_AGE_MINUTES = 15
 HHMM_RE = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
 OPEN_TIME = datetime.time(9, 15)
@@ -121,8 +144,10 @@ def ist_iso(now_utc):
 
 def normalize_symbol(sym):
     s = (sym or "").strip().upper()
-    if s.startswith("NSE:"):
-        s = s[4:]
+    for pfx in ("NSE:", "BSE:", "NFO:", "BFO:"):
+        if s.startswith(pfx):
+            s = s[len(pfx):]
+            break
     if s.endswith(".NS") or s.endswith(".BO"):
         s = s[:-3]
     return s
@@ -421,10 +446,58 @@ def _norm_cfg_value(k, v):
     return None
 
 
+def _cfg_holidays(cfg):
+    raw = (cfg or {}).get("extra_holidays")
+    if isinstance(raw, dict):
+        return {str(k).strip(): str(v or "custom holiday") for k, v in raw.items() if str(k).strip()}
+    if isinstance(raw, list):
+        return {str(x).strip(): "custom holiday" for x in raw if str(x).strip()}
+    return {}
+
+
+def _cfg_special_sessions(cfg):
+    out = dict(NSE_SPECIAL_SESSIONS)
+    raw = (cfg or {}).get("special_sessions")
+    if isinstance(raw, dict):
+        for k, v in raw.items():
+            if str(k).strip():
+                out[str(k).strip()] = v if isinstance(v, dict) else {"name": str(v or "special session")}
+    elif isinstance(raw, list):
+        for x in raw:
+            if str(x).strip():
+                out[str(x).strip()] = {"name": "special session"}
+    return out
+
+
+def trading_day(d, cfg=None):
+    iso_d = d.isoformat()
+    specials = _cfg_special_sessions(cfg)
+    if iso_d in specials:
+        sp = specials[iso_d]
+        return True, (sp.get("name") or "") if isinstance(sp, dict) else str(sp)
+    extra = _cfg_holidays(cfg)
+    if iso_d in extra:
+        return False, extra[iso_d]
+    if d.weekday() >= 5:
+        return False, "weekend"
+    hol = NSE_HOLIDAYS.get(iso_d)
+    if hol:
+        return False, hol
+    return True, ""
+
+
 def config_fingerprint(cfg):
     c = dict(RISK_DEFAULTS)
     c.update(cfg or {})
     snap = {k: _norm_cfg_value(k, c.get(k)) for k in sorted(RISK_DEFAULTS)}
+    if c.get("extra_holidays"):
+        snap["extra_holidays"] = sorted(_cfg_holidays(c).items())
+    if c.get("special_sessions"):
+        sp = _cfg_special_sessions(c)
+        snap["special_sessions"] = sorted((k, sp[k]) for k in sp if k not in NSE_SPECIAL_SESSIONS)
+    if isinstance(c.get("tick_sizes"), dict) and c["tick_sizes"]:
+        snap["tick_sizes"] = {normalize_symbol(str(k)): round(float(_f(v)), 4)
+                              for k, v in sorted(c["tick_sizes"].items()) if _f(v) and _f(v) > 0}
     blob = json.dumps(snap, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
 
@@ -456,7 +529,7 @@ def portfolio_fingerprint(portfolio, default_exch="NSE"):
 def executions_fingerprint(state, today):
     rows = []
     for rec in (state or {}).get("orders", []) or []:
-        if rec.get("status") in ("placed", "filled") and rec_day(rec) == today:
+        if rec.get("status") in ("placed", "filled", "cancelled") and rec_day(rec) == today:
             rows.append((
                 str(rec.get("status") or ""),
                 normalize_symbol(str(rec.get("symbol") or rec.get("tradingsymbol") or "")),
@@ -487,12 +560,17 @@ def _entry_window_error(now_utc, cfg):
     now_ist = to_ist(now_utc)
     d = now_ist.date()
     t = now_ist.time().replace(second=0, microsecond=0)
-    if d.weekday() >= 5:
-        return "NSE is closed (weekend)"
-    hol = NSE_HOLIDAYS.get(d.isoformat())
-    if hol:
-        return "NSE holiday (%s)" % hol
-    if t < OPEN_TIME or now_ist.time() >= CLOSE_TIME:
+    ok, why = trading_day(d, c)
+    if not ok:
+        if why == "weekend":
+            return "NSE is closed (weekend)"
+        return "NSE holiday (%s)" % why
+    open_t, close_t = OPEN_TIME, CLOSE_TIME
+    sp = _cfg_special_sessions(c).get(d.isoformat())
+    if isinstance(sp, dict) and sp.get("open") and sp.get("close"):
+        open_t = _hhmm_time(sp["open"]) or OPEN_TIME
+        close_t = _hhmm_time(sp["close"]) or CLOSE_TIME
+    if t < open_t or now_ist.time() >= close_t:
         return "NSE is closed (%s IST)" % t.strftime("%H:%M")
     if before is not None and t < before:
         return "before no_entries_before %s IST (it is %s)" % (before.strftime("%H:%M"), t.strftime("%H:%M"))
@@ -648,14 +726,45 @@ def ticket_json(order, idx, cfg, risk, state, today, now=None, portfolio=None, f
 
 # ---------------------------------------------------------------- fills -> portfolio
 
-def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date, product=None):
-    """Record a filled NSE order in trader/portfolio.json (INR cash & shares, lots tagged MIS/CNC)."""
+def _paise(x):
+    return math.floor(float(x) * 100 + 0.5 + 1e-9) / 100.0
+
+
+def leg_charges(side, price, qty, product="MIS", exchange="NSE", closing_cnc=False):
+    """Single-leg Indian statutory & brokerage charges in INR (Zerodha 2026 equity rate card)."""
+    side_u = str(side or "BUY").strip().upper()
+    prod = str(product or "MIS").strip().upper()
+    exch = str(exchange or "NSE").strip().upper()
+    q = int(round(float(qty)))
+    val = _paise(float(price) * q)
+    if prod == "CNC":
+        brokerage = 0.0
+        stt = _paise(0.001 * val)
+        stamp = _paise(0.00015 * val) if side_u == "BUY" else 0.0
+        dp = DP_CHARGE_INR if (side_u == "SELL" and closing_cnc and q > 0) else 0.0
+    else:
+        brokerage = _paise(min(20.0, 0.0003 * val))
+        stt = _paise(0.00025 * val) if side_u == "SELL" else 0.0
+        stamp = _paise(0.00003 * val) if side_u == "BUY" else 0.0
+        dp = 0.0
+    exchange_txn = _paise(TXN_RATE.get(exch, TXN_RATE["NSE"]) * val)
+    sebi = _paise(0.000001 * val)
+    gst = _paise(0.18 * (brokerage + exchange_txn + sebi))
+    total = _paise(brokerage + stt + exchange_txn + sebi + stamp + gst + dp)
+    return {"brokerage": brokerage, "stt": stt, "exchange_txn": exchange_txn, "sebi": sebi,
+            "stamp": stamp, "gst": gst, "dp": dp, "total": total}
+
+
+def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date, product=None, exchange=None):
+    """Record a filled NSE/BSE order in trader/portfolio.json (INR cash net of charges & MIS/CNC lots)."""
+    cfg = cfg or {}
+    exch = str(exchange or cfg.get("exchange") or "NSE").strip().upper()
     pf = read_json(portfolio_path, "portfolio", required=False)
     if pf is None:
         budget = cfg.get("budget")
         if not budget:
             raise TicketError("no %s yet and no budget in config to start it from" % portfolio_path)
-        pf = {"exchange": "NSE", "currency": "INR", "cash": float(budget), "positions": []}
+        pf = {"exchange": exch, "currency": "INR", "cash": float(budget), "positions": []}
     symbol = normalize_symbol(symbol)
     side_u = str(side).strip().upper()
     qty, price = float(qty), float(price)
@@ -665,43 +774,102 @@ def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date, product=None
         raise TicketError("NSE cash equities fill in whole shares only, got %s" % qty)
     qty = int(round(qty))
     cost = round(qty * price, 2)
+    prod = str(product).strip().upper() if product else None
+    eff_prod = prod or str(cfg.get("product") or "MIS").strip().upper()
     pos = None
     for p in pf.setdefault("positions", []):
-        if normalize_symbol(str(p.get("tradingsymbol") or p.get("ticker") or p.get("symbol") or "")) == symbol:
+        p_sym = normalize_symbol(str(p.get("tradingsymbol") or p.get("ticker") or p.get("symbol") or ""))
+        p_ex = str(p.get("exchange") or "NSE").strip().upper()
+        if p_sym == symbol and p_ex == exch:
             pos = p
+            break
     if side_u == "BUY":
         if pos is None:
-            pos = {"tradingsymbol": symbol, "ticker": symbol, "exchange": "NSE", "shares": 0, "lots": []}
+            pos = {"tradingsymbol": symbol, "ticker": symbol, "exchange": exch, "shares": 0, "lots": []}
             pf["positions"].append(pos)
         lots = pos.setdefault("lots", [])
-        lot = {"id": "%s-%d" % (symbol, len(lots) + 1), "date": date, "shares": qty, "cost": cost}
-        if product:
-            lot["product"] = str(product).upper()
-        lots.append(lot)
-        pos["shares"] = int(round(float(pos.get("shares", 0)) + qty))
-        pf["cash"] = round(float(pf.get("cash", 0)) - cost, 2)
+        rem = float(qty)
+        # Cover matching short lots first (MIS before untagged when prod is set)
+        short_lots = [l for l in lots if float(l.get("shares", 0)) < -1e-9
+                      and (prod is None or l.get("product") in (prod, None))]
+        short_lots.sort(key=lambda l: (0 if l.get("product") == prod else 1, l.get("date", "")))
+        for lot in short_lots:
+            if rem <= 1e-9:
+                break
+            sh_abs = -float(lot["shares"])
+            take = min(rem, sh_abs)
+            per = float(lot["cost"]) / sh_abs if sh_abs else 0.0
+            lot["cost"] = round(float(lot["cost"]) - per * take, 2)
+            lot["shares"] = -int(round(sh_abs - take))
+            rem -= take
+        if rem > 1e-9:
+            rem_i = int(round(rem))
+            lot = {"id": "%s-%d" % (symbol, len(lots) + 1), "date": date,
+                   "shares": rem_i, "cost": round(rem_i * price, 2)}
+            if prod:
+                lot["product"] = prod
+            lots.append(lot)
+        pos["lots"] = [l for l in lots if abs(float(l["shares"])) > 1e-9]
+        pos["shares"] = int(round(sum(float(l["shares"]) for l in pos["lots"])))
+        if not pos["lots"] and pos["shares"] == 0:
+            pf["positions"].remove(pos)
+        ch = leg_charges("BUY", price, qty, eff_prod, exch, closing_cnc=False)
+        pf["cash"] = round(float(pf.get("cash", 0)) - cost - ch["total"], 2)
+        pf["charges_paid"] = round(float(pf.get("charges_paid", 0)) + ch["total"], 2)
     else:
-        if pos is None or float(pos.get("shares", 0)) + 1e-9 < qty:
-            raise TicketError("cannot record selling %d %s: portfolio holds %s"
-                              % (qty, symbol, pos.get("shares", 0) if pos else 0))
-        left = float(qty)
-        prod = str(product).upper() if product else None
-        # sell the same product's lots first (MIS before CNC for an MIS exit), then untagged, then the rest
-        rank = (lambda l: 0 if l.get("product") == prod else 1 if not l.get("product") else 2) if prod \
-            else (lambda l: 0)
-        for lot in sorted(pos.get("lots", []), key=lambda l: (rank(l), l.get("date", ""))):
+        lots = list(pos.get("lots", [])) if pos else []
+        # Never touch another product's lots (an MIS sell never liquidates CNC demat holdings)
+        if prod:
+            elig = [l for l in lots if float(l.get("shares", 0)) > 1e-9 and l.get("product") in (prod, None)]
+            other_sh = sum(float(l.get("shares", 0)) for l in lots
+                           if float(l.get("shares", 0)) > 1e-9 and l.get("product") not in (prod, None))
+            elig.sort(key=lambda l: (0 if l.get("product") == prod else 1, l.get("date", "")))
+        else:
+            elig = [l for l in lots if float(l.get("shares", 0)) > 1e-9]
+            other_sh = 0.0
+            elig.sort(key=lambda l: l.get("date", ""))
+        avail_long = sum(float(l["shares"]) for l in elig)
+        if not lots and pos is not None and (prod is None or pos.get("product") in (prod, None)):
+            avail_long = max(float(pos.get("shares", 0)), 0.0)
+        short_rem = qty - avail_long
+        if short_rem > 1e-9:
+            can_short = bool(cfg.get("allow_short", False)) and eff_prod == "MIS"
+            if not can_short:
+                other_note = (" (%s shares held in another product, untouched)" % _str_num(other_sh)) if other_sh > 0 else ""
+                raise TicketError("cannot record selling %d %s (%s): portfolio holds %s %s shares%s"
+                                  % (qty, symbol, eff_prod, _str_num(avail_long), eff_prod, other_note))
+        left = min(float(qty), avail_long)
+        closed_cnc = False
+        for lot in elig:
             if left <= 1e-9:
                 break
             take = min(left, float(lot["shares"]))
-            per = float(lot["cost"]) / float(lot["shares"]) if float(lot["shares"]) else 0
+            if (lot.get("product") or eff_prod) == "CNC" and take > 1e-9:
+                closed_cnc = True
+            per = float(lot["cost"]) / float(lot["shares"]) if float(lot["shares"]) else 0.0
             lot["cost"] = round(float(lot["cost"]) - per * take, 2)
             lot["shares"] = int(round(float(lot["shares"]) - take))
             left -= take
-        pos["lots"] = [l for l in pos.get("lots", []) if float(l["shares"]) > 1e-9]
-        pos["shares"] = int(round(float(pos["shares"]) - qty))
-        if pos["shares"] <= 0:
+        if pos is None:
+            pos = {"tradingsymbol": symbol, "ticker": symbol, "exchange": exch, "shares": 0, "lots": []}
+            pf["positions"].append(pos)
+            lots = pos["lots"]
+        if short_rem > 1e-9:
+            sh_i = int(round(short_rem))
+            lots.append({"id": "%s-%d" % (symbol, len(lots) + 1), "date": date,
+                         "shares": -sh_i, "cost": round(sh_i * price, 2), "product": "MIS"})
+        if lots:
+            pos["lots"] = [l for l in lots if abs(float(l["shares"])) > 1e-9]
+            pos["shares"] = int(round(sum(float(l["shares"]) for l in pos["lots"])))
+        else:
+            pos["shares"] = int(round(float(pos.get("shares", 0)) - qty))
+            if eff_prod == "CNC" and avail_long > 1e-9:
+                closed_cnc = True
+        if not pos.get("lots") and pos["shares"] == 0:
             pf["positions"].remove(pos)
-        pf["cash"] = round(float(pf.get("cash", 0)) + cost, 2)
+        ch = leg_charges("SELL", price, qty, eff_prod, exch, closing_cnc=closed_cnc)
+        pf["cash"] = round(float(pf.get("cash", 0)) + cost - ch["total"], 2)
+        pf["charges_paid"] = round(float(pf.get("charges_paid", 0)) + ch["total"], 2)
     write_json(portfolio_path, pf)
     return pf
 
@@ -723,15 +891,22 @@ def held_by_product(pf, sym):
     return out
 
 
-def log_fill(state_path, now, today, symbol, side, qty, price):
+def log_fill(state_path, now, today, symbol, side, qty, price, product=None, exchange="NSE", charges=None):
     state = load_state(state_path)
     sym = normalize_symbol(symbol)
     side_u = str(side).strip().upper()
-    state.setdefault("orders", []).append({
-        "at": ist_iso(now), "date": today, "status": "filled", "exchange": "NSE",
+    exch = str(exchange or "NSE").strip().upper()
+    prod = str(product or "MIS").strip().upper()
+    ch_val = charges
+    if ch_val is None:
+        ch_val = leg_charges(side_u, price, qty, prod, exch, closing_cnc=(prod == "CNC" and side_u == "SELL"))["total"]
+    rec = {
+        "at": ist_iso(now), "date": today, "status": "filled", "exchange": exch, "product": prod,
         "symbol": sym, "tradingsymbol": sym, "side": side_u,
-        "qty": int(round(float(qty))), "price": float(price),
-        "plain": "%s %s NSE:%s at %s" % (side_u, _str_num(float(qty)), sym, _money(price))})
+        "qty": int(round(float(qty))), "price": float(price), "charges": round(float(ch_val), 2),
+        "plain": "%s %s %s:%s (%s) at %s" % (side_u, _str_num(float(qty)), exch, sym, prod, _money(price)),
+    }
+    state.setdefault("orders", []).append(rec)
     write_json(state_path, state)
 
 
@@ -851,10 +1026,16 @@ def cmd_result(a):
     order = _pick(orders, a.index)
     fp = fingerprint(order)
     rec = latest(state, fp, today)
-    if not rec or rec.get("status") != "approved":
+    allowed_prev = ("approved", "placed") if a.status == "cancelled" else ("approved",)
+    if not rec or rec.get("status") not in allowed_prev:
+        if a.status == "cancelled":
+            raise TicketError("order %d has no approval or open placement recorded today to cancel" % a.index)
         raise TicketError("order %d has no yes recorded today; a result can only follow an approval" % a.index)
+    ord_prod = str(order.get("product") or cfg.get("product") or "MIS").strip().upper()
+    ord_exch = str(order.get("exchange") or rec.get("exchange") or cfg.get("exchange") or "NSE").strip().upper()
     new = {"at": ist_iso(now), "date": today, "index": a.index, "fingerprint": fp,
-           "exchange": rec.get("exchange", "NSE"), "symbol": rec["symbol"], "tradingsymbol": rec["symbol"],
+           "exchange": ord_exch, "product": ord_prod,
+           "symbol": rec["symbol"], "tradingsymbol": rec["symbol"],
            "side": rec["side"], "plain": rec["plain"], "status": a.status, "paper": rec.get("paper", True)}
     for k in ("qty", "kind", "max_loss", "net_max_loss", "stop"):
         if rec.get(k) is not None:
@@ -867,20 +1048,24 @@ def cmd_result(a):
         new["note"] = a.note
     filled = a.status == "placed" and a.filled_qty and a.filled_price
     if filled:
-        apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today,
-                   order.get("product"))
+        pf_before = read_json(a.portfolio, "portfolio", required=False) or {}
+        paid_before = float(pf_before.get("charges_paid", 0.0))
+        pf_after = apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today,
+                              ord_prod, ord_exch)
+        ch_paid = round(float(pf_after.get("charges_paid", 0.0)) - paid_before, 2)
     state["orders"].append(new)
     write_json(a.state, state)
     print("Recorded order %d as %s." % (a.index, a.status))
     if filled:
-        log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price)
+        log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price,
+                 ord_prod, ord_exch, charges=ch_paid)
         print("Added the fill to %s." % a.portfolio)
     elif a.status == "placed":
-        print("When it fills, record it: ticket.py fill --symbol %s --side %s --qty Q --price P"
-              % (rec["symbol"], rec["side"].lower()))
+        print("When it fills, record it: ticket.py fill --symbol %s --side %s --product %s --qty Q --price P"
+              % (rec["symbol"], rec["side"].lower(), ord_prod))
         if rec.get("kind") == "entry" and has_exit_legs(order):
             print("When the SL or Target leg fills later, cancel the opposite MIS leg immediately and "
-                  "record that sell with ticket.py fill.")
+                  "record that sell with ticket.py fill --product %s." % ord_prod)
     return 0
 
 
@@ -891,10 +1076,15 @@ def cmd_fill(a):
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
         raise TicketError("--date wants a date like 2026-12-11")
     sym = normalize_symbol(a.symbol)
-    pf = apply_fill(a.portfolio, cfg, sym, a.side, a.qty, a.price, date, a.product)
-    log_fill(a.state, now, date, sym, a.side, a.qty, a.price)
-    print("Recorded %s %s NSE:%s at %s on %s in %s. Cash now %s." % (
-        a.side.upper(), a.qty, sym, _money(a.price), date, a.portfolio, _money(pf["cash"])))
+    prod = (a.product or str(cfg.get("product") or "MIS")).upper()
+    exch = str(cfg.get("exchange") or "NSE").strip().upper()
+    pf_before = read_json(a.portfolio, "portfolio", required=False) or {}
+    paid_before = float(pf_before.get("charges_paid", 0.0))
+    pf = apply_fill(a.portfolio, cfg, sym, a.side, a.qty, a.price, date, prod, exch)
+    ch_paid = round(float(pf.get("charges_paid", 0.0)) - paid_before, 2)
+    log_fill(a.state, now, date, sym, a.side, a.qty, a.price, prod, exch, charges=ch_paid)
+    print("Recorded %s %s %s:%s (%s) at %s on %s in %s. Cash now %s." % (
+        a.side.upper(), a.qty, exch, sym, prod, _money(a.price), date, a.portfolio, _money(pf["cash"])))
     return 0
 
 
@@ -1018,10 +1208,10 @@ def main(argv=None):
     common(p)
     p.add_argument("--index", type=int, required=True)
     p.add_argument("--reply")
-    p = sub.add_parser("result", help="record paper fill or broker Allow once / Deny outcome")
+    p = sub.add_parser("result", help="record paper fill or broker Allow once / Deny / Cancel outcome")
     common(p)
     p.add_argument("--index", type=int, required=True)
-    p.add_argument("--status", required=True, choices=["placed", "denied", "failed"])
+    p.add_argument("--status", required=True, choices=["placed", "denied", "failed", "cancelled"])
     p.add_argument("--broker-id")
     p.add_argument("--note")
     p.add_argument("--filled-qty")

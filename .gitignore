@@ -1,0 +1,11 @@
+# Byte-compiled / cache files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Runtime day-trader workspace output
+/trader/
+*.tmp
+
+# OS metadata
+.DS_Store
