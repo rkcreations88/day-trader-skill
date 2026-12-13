@@ -82,6 +82,8 @@ python3 trader-entry/entry.py check RELIANCE --setup orb               # waiting
 python3 trader-entry/entry.py watch RELIANCE --until 15:00             # bar by bar until trigger
 python3 trader-exit/exit.py plan --stop or-mid --target 1R --write     # NSE tick-rounded -> trader/plan.json
 python3 trader-timemachine/timemachine.py run --until 15:15 --write    # 10,000 75-bar replays + history
+python3 trader-timemachine/replay.py fetch --symbols RELIANCE,TCS,INFY # 1-week offline NSE replay bundle
+python3 trader-timemachine/replay.py run --speed 60 --mode interactive # real-time/accelerated 5-day pipeline audit
 python3 trader-budget/size.py --write                                  # INR size + exact charges -> trader/orders.json
 python3 trader-risk/check.py                                           # PASS / BLOCK per NSE order
 python3 trader-broker/ticket.py show                                   # tickets (paper ledger or Kite JSON)
@@ -145,7 +147,7 @@ trader-scanner/     SKILL.md, scan.py
 trader-news/        SKILL.md, news.py
 trader-entry/       SKILL.md, entry.py
 trader-exit/        SKILL.md, exit.py
-trader-timemachine/ SKILL.md, timemachine.py
+trader-timemachine/ SKILL.md, timemachine.py, replay.py
 trader-risk/        SKILL.md, check.py
 trader-budget/      SKILL.md, size.py, config.example.json, targets.example.json
 trader-broker/      SKILL.md, ticket.py, claude_desktop_config.example.json

@@ -245,6 +245,62 @@ class RulesAndCli(unittest.TestCase):
             m = load(folder, mod_name)
             self.assertEqual(m.NSE_HOLIDAYS, alerts.NSE_HOLIDAYS, mod_name)
 
+    def test_dated_plan_stop_rings_again_on_later_trading_day(self):
+        # Day 1: Monday stop rings and records rung["reliance-plan-stop"]
+        r_mon = alerts.rules_from_plan(dict(SAMPLE_PLAN, date="2026-12-07", stop=1278.0, target=1293.0))
+        t_mon = ist("2026-12-07 11:00")
+        q_mon = {"RELIANCE": {"symbol": "RELIANCE", "price": 1277.0, "prev_close": 1280.0,
+                              "time": "2026-12-07T05:30:00Z"}}
+        rings_mon, st = alerts.evaluate(r_mon, q_mon, alerts.market_status(t_mon), {}, t_mon)
+        self.assertEqual([r["id"] for r in rings_mon], ["reliance-plan-stop"])
+
+        # Same day: stays quiet
+        rings_mon2, st = alerts.evaluate(r_mon, q_mon, alerts.market_status(ist("2026-12-07 11:05")), st,
+                                         ist("2026-12-07 11:05"))
+        self.assertEqual(rings_mon2, [])
+
+        # Day 2: Wednesday new plan for same symbol MUST ring again (same rule id, new date)
+        r_wed = alerts.rules_from_plan(dict(SAMPLE_PLAN, date="2026-12-09", stop=1280.0, target=1296.0))
+        t_wed = ist("2026-12-09 10:30")
+        q_wed = {"RELIANCE": {"symbol": "RELIANCE", "price": 1279.0, "prev_close": 1285.0,
+                              "time": "2026-12-09T05:00:00Z"}}
+        rings_wed, _ = alerts.evaluate(r_wed, q_wed, alerts.market_status(t_wed), st, t_wed)
+        self.assertEqual([r["id"] for r in rings_wed], ["reliance-plan-stop"])
+
+    def test_offline_multibar_chart_slices_quote_causally_to_now(self):
+        # Multi-bar 5m chart where meta.regularMarketPrice is future (1310.0 at 15:30)
+        t0 = int((ist("2026-12-11 09:15") - DT(1970, 1, 1)).total_seconds())
+        chart = {
+            "chart": {
+                "result": [{
+                    "meta": {
+                        "currency": "INR", "symbol": "RELIANCE.NS", "dataGranularity": "5m",
+                        "regularMarketPrice": 1310.0, "regularMarketTime": t0 + 75 * 300,
+                        "previousClose": 1270.0,
+                    },
+                    "timestamp": [t0, t0 + 300, t0 + 600],
+                    "indicators": {"quote": [{
+                        "open": [1275.0, 1280.0, 1284.0],
+                        "high": [1281.0, 1285.0, 1315.0],
+                        "low": [1274.0, 1279.0, 1283.0],
+                        "close": [1280.0, 1284.0, 1310.0],
+                        "volume": [10000, 12000, 15000],
+                    }]},
+                }],
+                "error": None,
+            }
+        }
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "yahoo-RELIANCE.json"), "w", encoding="utf-8") as fh:
+                json.dump(chart, fh)
+            # At 09:25 IST, only 09:15 (closes 09:20) and 09:20 (closes 09:25) are closed; 09:25 bar (1310) is future
+            q, errs = alerts.get_quotes(["RELIANCE"], "yahoo", d, now_utc=ist("2026-12-11 09:25"))
+            self.assertEqual(errs, [])
+            self.assertEqual(q["RELIANCE"]["price"], 1284.0)
+            self.assertEqual(q["RELIANCE"]["high"], 1285.0)
+            self.assertEqual(q["RELIANCE"]["low"], 1274.0)
+            self.assertEqual(q["RELIANCE"]["prev_close"], 1270.0)
+
 
 if __name__ == "__main__":
     unittest.main()

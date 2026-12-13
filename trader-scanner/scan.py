@@ -541,26 +541,62 @@ def vix_regime(vix):
     return "high (stressed / choppy)"
 
 
-def build_pulse(data):
-    """{sym: series} -> list of index pulse dicts + VIX regime."""
+PULSE_INTRADAY_STEPS = {
+    "1m": 60, "2m": 120, "5m": 300, "15m": 900, "30m": 1800, "60m": 3600, "1h": 3600,
+}
+
+
+def build_pulse(data, now_utc=None, cfg=None):
+    """{sym: series} -> list of index pulse dicts + VIX regime.
+    When now_utc is provided and series timestamps span past now_utc (historical replay),
+    slices causally to avoid reading future meta.regularMarketPrice."""
     rows = []
     vix_val = None
+    now_ts = int((now_utc - datetime.datetime(1970, 1, 1)).total_seconds()) if now_utc is not None else None
+    now_day = to_ist(now_utc).date() if now_utc is not None else None
     for sym, label in PULSE_INDICES:
         s = data.get(sym)
         if not s:
             rows.append({"symbol": sym, "name": label, "price": None, "prev_close": None, "change_pct": None})
             continue
         meta = s.get("meta") or {}
-        closes = [float(c) for c in (s.get("c") or []) if c is not None]
-        price = meta.get("regularMarketPrice")
-        if price is None and closes:
-            price = closes[-1]
-        # chartPreviousClose is the close before the whole 5d range, not yesterday's close
-        prev = meta.get("previousClose")
-        if prev is None and len(closes) >= 2:
-            prev = closes[-2]
-        if prev is None:
-            prev = meta.get("chartPreviousClose")
+        stamps = s.get("t") or []
+        raw_c = s.get("c") or []
+        gran = str(meta.get("dataGranularity") or "").lower()
+        step_sec = PULSE_INTRADAY_STEPS.get(gran)
+        price = None
+        prev = None
+        if now_utc is not None and stamps and step_sec:
+            closed = []
+            for ts, c in zip(stamps, raw_c):
+                if ts is None or c is None:
+                    continue
+                if int(ts) + step_sec <= now_ts:
+                    closed.append((ts_to_ist(ts).date(), float(c)))
+            if closed:
+                price = closed[-1][1]
+                cur_d = closed[-1][0]
+                prior = [c for d, c in closed if d < cur_d]
+                prev = prior[-1] if prior else (meta.get("previousClose") or meta.get("chartPreviousClose"))
+        elif now_utc is not None and stamps:
+            rmt = meta.get("regularMarketTime")
+            rmt_day = ts_to_ist(rmt).date() if isinstance(rmt, (int, float)) else None
+            if rmt_day is not None and rmt_day > now_day:
+                dc = daily_closes(s, now_utc, cfg)
+                if dc:
+                    price = dc[-1][1]
+                    prev = dc[-2][1] if len(dc) >= 2 else meta.get("chartPreviousClose")
+        if price is None:
+            closes = [float(c) for c in raw_c if c is not None]
+            price = meta.get("regularMarketPrice")
+            if price is None and closes:
+                price = closes[-1]
+            # chartPreviousClose is the close before the whole 5d range, not yesterday's close
+            prev = meta.get("previousClose")
+            if prev is None and len(closes) >= 2:
+                prev = closes[-2]
+            if prev is None:
+                prev = meta.get("chartPreviousClose")
         chg_pct = round((float(price) / float(prev) - 1.0) * 100.0, 2) if (price is not None and prev) else None
         price_r = round(float(price), 2) if price is not None else None
         prev_r = round(float(prev), 2) if prev is not None else None
@@ -688,7 +724,11 @@ def scan_daily(data, symbols, now_utc, min_price, min_volume, cfg=None):
                 and (d_last is None or d_last < today)
                 and (rmt_day is None or rmt_day == today)
             )
-            if in_morning_reset and (meta_vol is None or meta_vol < min_volume):
+            if rmt_day is not None and rmt_day > today:
+                # Never leak future meta.regularMarketVolume into a historical --now replay.
+                vol = None
+                vol_partial = False
+            elif in_morning_reset and (meta_vol is None or meta_vol < min_volume):
                 vol = None
                 vol_partial = True
             else:
@@ -1055,7 +1095,7 @@ def cmd_pulse(a):
         data, failed = load_offline(a.offline)
     else:
         data, failed = fetch_spark(syms, "5d", "1d", a.pause, a)
-    rows, vix_val, regime = build_pulse(data)
+    rows, vix_val, regime = build_pulse(data, now_utc=now if (a.offline and a.now) else None)
     doc = {"created_by": "trader-scanner", "as_of": to_ist(now).strftime("%Y-%m-%d %H:%M IST"),
            "source": "yahoo", "indices": rows, "india_vix": vix_val, "vix_regime": regime}
     if a.json:

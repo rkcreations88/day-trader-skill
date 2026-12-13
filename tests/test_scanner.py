@@ -278,6 +278,41 @@ class NseOrbAndDaily(unittest.TestCase):
             self.assertNotIn("needs a level", out_e.getvalue() + err_e.getvalue())
             self.assertIn("RELIANCE", out_e.getvalue())
 
+    def test_historical_pulse_and_daily_do_not_leak_future_meta(self):
+        # Pulse with future meta.regularMarketPrice on 2026-12-11 when --now is 2026-12-09 09:05 IST
+        s_nsei = {
+            "t": [ts("2026-12-07 09:15"), ts("2026-12-08 09:15"), ts("2026-12-09 09:15"), ts("2026-12-11 09:15")],
+            "c": [24000.0, 24200.0, 24500.0, 25500.0],
+            "o": None, "h": None, "l": None, "v": None,
+            "meta": {"regularMarketPrice": 25500.0, "previousClose": 24500.0,
+                     "regularMarketTime": ts("2026-12-11 15:30")},
+        }
+        s_vix = {
+            "t": [ts("2026-12-07 09:15"), ts("2026-12-08 09:15"), ts("2026-12-09 09:15"), ts("2026-12-11 09:15")],
+            "c": [12.0, 12.5, 18.0, 26.0],
+            "o": None, "h": None, "l": None, "v": None,
+            "meta": {"regularMarketPrice": 26.0, "previousClose": 18.0,
+                     "regularMarketTime": ts("2026-12-11 15:30")},
+        }
+        rows, vix_val, regime = scan.build_pulse({"^NSEI": s_nsei, "^INDIAVIX": s_vix},
+                                                 now_utc=scan.parse_now("2026-12-09 09:05"))
+        nsei_row = [r for r in rows if r["symbol"] == "^NSEI"][0]
+        self.assertEqual(nsei_row["price"], 24200.0)
+        self.assertEqual(nsei_row["prev_close"], 24000.0)
+        self.assertEqual(vix_val, 12.5)
+        self.assertIn("low", regime)
+
+        # Daily scan with spark (no per-bar volume) and future meta.regularMarketTime must not pass via future meta volume
+        data, _ = scan.load_offline(os.path.join(SDIR, "daily-spark-nse.json"))
+        future_meta = {
+            k: dict(v, v=None, meta=dict(v["meta"], regularMarketVolume=9000000,
+                                         regularMarketTime=ts("2026-12-15 15:30")))
+            for k, v in data.items()
+        }
+        hits, counts, _ = scan.scan_daily(future_meta, ["RELIANCE"], scan.parse_now("2026-12-10 09:05"), 20.0, 500000)
+        self.assertEqual(hits, [])
+        self.assertEqual(counts["illiquid"], 1)
+
 
 
 class NseHeaders(unittest.TestCase):

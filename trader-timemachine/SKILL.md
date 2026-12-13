@@ -41,6 +41,26 @@ python3 "${CLAUDE_SKILL_DIR}/timemachine.py" chart --from           # ASCII fan 
 Other flags: `--replays N`, `--seed N` (default 19), `--window N` (default 2
 bars), `--offline FILE` (saved Yahoo `.NS` chart JSON), `--now "2026-12-11 10:00"` (IST).
 
+## 1-week real-time historical replay (`replay.py`)
+
+To test the entire skill pipeline (`scanner -> entry -> exit -> timemachine ->
+budget -> risk -> paper broker -> alerts -> flatten`) bar by bar across the
+last ~5 NSE trading sessions with strict zero look-ahead and an automated issue
+report:
+
+```bash
+python3 "${CLAUDE_SKILL_DIR}/replay.py" fetch --symbols RELIANCE,HDFCBANK,TCS,INFY,ICICIBANK
+python3 "${CLAUDE_SKILL_DIR}/replay.py" run --bundle trader/sim/bundle --speed 60 --mode interactive
+python3 "${CLAUDE_SKILL_DIR}/replay.py" run --bundle trader/sim/bundle --speed 0 --mode auto
+python3 "${CLAUDE_SKILL_DIR}/replay.py" report --run trader/sim/runs/<run-id>
+```
+
+- **Pacing (`--speed`)**: `1` = true 1x wall-clock real-time, `60` = 60x accelerated (5s per 5m bar), `0` = instant batch for fast bug hunting.
+- **Modes (`--mode`)**: `auto` (unattended full-week paper-only audit) or `interactive` (pauses the simulated clock at each trigger/exit for manual `y`/`n`/`c`/`q` stepping).
+- **Strategy & quality filters**: fresh-bar trigger enforcement (`--max-trigger-age 0` default, never chases stale breakouts), `--no-entries-after HH:MM`, `--max-trades-per-day N`, `--stop or-low|atr:1.5`, `--target 1.5R|2R`, `--min-volume-x X`, `--min-stop-pct X`, `--min-net-rr X`, `--gate-timemachine`, `--max-vix X`, `--min-nifty-pct X`, and `--require-daily-hit`.
+- **Outputs**: writes `summary.json`, `issues.json`, `events.jsonl`, and `report.md` into an isolated run folder (`trader/sim/runs/<run-id>/`), flagging pipeline errors, look-ahead leaks, intrabar stop breaches missed by close-only alerts, Indian charge drag on net R:R, MIS flat-by misses, and Yahoo bar gaps.
+- **Hard paper-only lock**: `replay.py` refuses any config with `"paper": false`, never touches live `trader/` state, and never calls live Kite MCP tools.
+
 ## What it reads and writes
 
 | file | what |

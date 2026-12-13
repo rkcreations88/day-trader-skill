@@ -252,5 +252,305 @@ class NseTimeMachine(unittest.TestCase):
         self.assertEqual((oc, ex_px), ("target", 1300.0))
 
 
+replay = load("trader-timemachine", "replay")
+
+
+def _make_replay_fixture_dir(base_dir):
+    """Build a 100% offline 5-day + 22-prior-session synthetic fixture folder (5m, daily, pulse)."""
+    days = []
+    d = datetime.date(2026, 12, 11)
+    while len(days) < 27:
+        if d.weekday() < 5 and d.isoformat() not in replay.NSE_HOLIDAYS:
+            days.append(d)
+        d -= datetime.timedelta(days=1)
+    days.sort()
+    replay_days = days[-5:]  # Mon..Fri: 2026-12-07 .. 2026-12-11
+
+    # 5m chart for RELIANCE:
+    # - Prior 22 days: steady random walk (gives >=20 full sessions for timemachine)
+    # - Day 0 (Mon): ORB breakout at 09:35, intrabar wick below stop at 09:45 while closing above stop
+    # - Day 1 (Tue): ORB breakout at 09:35, rallies to hit 2R target cleanly at 10:00
+    # - Day 2 (Wed): ORB breakout at 09:35, drifts sideways until 15:15 flat_by exit
+    # - Day 3 (Thu): no ORB breakout
+    # - Day 4 (Fri): ORB breakout at 09:35, clean close below stop at 09:50 (verifies multi-day dated stop rings!)
+    rng = random.Random(7)
+    stamps, o, h, l, c, v = [], [], [], [], [], []
+    px = 1280.0
+    for di, day in enumerate(days):
+        is_replay = day in replay_days
+        r_idx = replay_days.index(day) if is_replay else -1
+        for slot in range(75):
+            local = datetime.datetime.combine(day, datetime.time(9, 15)) + datetime.timedelta(minutes=5 * slot)
+            ts = replay.ts_of(replay.ist_to_utc(local))
+            stamps.append(ts)
+            if not is_replay:
+                step = rng.uniform(-0.0025, 0.0028)
+                op = round(px, 2)
+                cl = round(px * (1 + step), 2)
+                hi = round(max(op, cl) * 1.0015, 2)
+                lo = round(min(op, cl) * 0.9985, 2)
+                px = cl
+            else:
+                # Opening range bars 0, 1, 2: [1270..1280], mid = 1275
+                if slot in (0, 1, 2):
+                    op, hi, lo, cl = 1274.0, 1280.0, 1270.0, 1276.0
+                elif r_idx == 0:  # Mon: trigger @ 1285 (bar 3, closes 09:35), stop=1275, target=1305
+                    if slot == 3:
+                        op, hi, lo, cl = 1277.0, 1286.0, 1276.0, 1285.0
+                    elif slot == 5:  # 09:40-09:45: wick below 1275 stop, close above stop -> missed by close-only alerts!
+                        op, hi, lo, cl = 1284.0, 1285.0, 1273.5, 1282.0
+                    else:
+                        op, hi, lo, cl = 1283.0, 1286.0, 1281.0, 1284.0
+                elif r_idx == 1:  # Tue: trigger @ 1285, target 1305 hit at slot 8
+                    if slot == 3:
+                        op, hi, lo, cl = 1277.0, 1286.0, 1276.0, 1285.0
+                    elif slot >= 8:
+                        op, hi, lo, cl = 1304.0, 1309.0, 1303.0, 1308.0
+                    else:
+                        op, hi, lo, cl = 1286.0, 1295.0, 1284.0, 1292.0
+                elif r_idx == 2:  # Wed: trigger @ 1285, stays in [1279..1295] through 15:15 flat_by
+                    if slot == 3:
+                        op, hi, lo, cl = 1277.0, 1286.0, 1276.0, 1285.0
+                    else:
+                        op, hi, lo, cl = 1286.0, 1290.0, 1282.0, 1287.0
+                elif r_idx == 3:  # Thu: stays below OR high 1280 all day
+                    op, hi, lo, cl = 1275.0, 1278.0, 1272.0, 1274.0
+                else:  # Fri: trigger @ 1285, clean close below stop 1275 at slot 6
+                    if slot == 3:
+                        op, hi, lo, cl = 1277.0, 1286.0, 1276.0, 1285.0
+                    elif slot >= 6:
+                        op, hi, lo, cl = 1276.0, 1277.0, 1271.0, 1272.0
+                    else:
+                        op, hi, lo, cl = 1283.0, 1284.0, 1279.0, 1280.0
+            o.append(op); h.append(hi); l.append(lo); c.append(cl); v.append(50000)
+
+    doc_5m = {
+        "chart": {
+            "result": [{
+                "meta": {"currency": "INR", "symbol": "RELIANCE.NS", "dataGranularity": "5m",
+                         "regularMarketPrice": c[-1], "regularMarketTime": stamps[-1] + 300,
+                         "previousClose": 1275.0},
+                "timestamp": stamps,
+                "indicators": {"quote": [{"open": o, "high": h, "low": l, "close": c, "volume": v}]},
+            }],
+            "error": None,
+        }
+    }
+    os.makedirs(os.path.join(base_dir, "5m"), exist_ok=True)
+    os.makedirs(os.path.join(base_dir, "daily"), exist_ok=True)
+    os.makedirs(os.path.join(base_dir, "pulse"), exist_ok=True)
+    replay._write_json(os.path.join(base_dir, "5m", "RELIANCE.json.gz"), doc_5m, compress=True)
+
+    # Daily chart (40 trading days) with a 20d breakout setup
+    ddays = []
+    dd = datetime.date(2026, 12, 11)
+    while len(ddays) < 40:
+        if dd.weekday() < 5 and dd.isoformat() not in replay.NSE_HOLIDAYS:
+            ddays.append(dd)
+        dd -= datetime.timedelta(days=1)
+    ddays.sort()
+    d_stamps, d_c, d_v = [], [], []
+    for i, day in enumerate(ddays):
+        d_stamps.append(replay.ts_of(replay.ist_to_utc(datetime.datetime.combine(day, datetime.time(9, 15)))))
+        d_c.append(round(1200.0 + i * 2.5, 2))
+        d_v.append(1200000)
+    doc_daily = {
+        "chart": {
+            "result": [{
+                "meta": {"currency": "INR", "symbol": "RELIANCE.NS", "dataGranularity": "1d",
+                         "regularMarketPrice": d_c[-1], "regularMarketVolume": 1200000,
+                         "regularMarketTime": d_stamps[-1], "chartPreviousClose": 1195.0},
+                "timestamp": d_stamps,
+                "indicators": {"quote": [{"open": d_c, "high": d_c, "low": d_c, "close": d_c, "volume": d_v}]},
+            }],
+            "error": None,
+        }
+    }
+    replay._write_json(os.path.join(base_dir, "daily", "RELIANCE.json.gz"), doc_daily, compress=True)
+
+    # Pulse charts
+    for psym, base_px in (("^NSEI", 24500.0), ("^NSEBANK", 52000.0), ("^INDIAVIX", 14.5)):
+        p_c = [round(base_px + (i % 5) * 0.5, 2) for i in range(len(d_stamps))]
+        doc_p = {
+            "chart": {
+                "result": [{
+                    "meta": {"currency": "INR", "symbol": psym, "dataGranularity": "1d",
+                             "regularMarketPrice": p_c[-1], "regularMarketTime": d_stamps[-1],
+                             "chartPreviousClose": base_px},
+                    "timestamp": d_stamps,
+                    "indicators": {"quote": [{"open": p_c, "high": p_c, "low": p_c, "close": p_c, "volume": [0] * len(p_c)}]},
+                }],
+                "error": None,
+            }
+        }
+        replay._write_json(os.path.join(base_dir, "pulse", "%s.json.gz" % replay.safe_fname(psym)), doc_p, compress=True)
+    return [d.isoformat() for d in replay_days]
+
+
+def run_replay_cli(argv):
+    out, err = io.StringIO(), io.StringIO()
+    with redirect_stdout(out), redirect_stderr(err):
+        code = replay.main(argv)
+    return code, out.getvalue(), err.getvalue()
+
+
+class HistoricalReplaySimulator(unittest.TestCase):
+    def test_fetch_offline_bundle_and_zero_lookahead_guard(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw_dir = os.path.join(d, "raw")
+            bdir = os.path.join(d, "bundle")
+            expected_days = _make_replay_fixture_dir(raw_dir)
+            rc, out, err = run_replay_cli([
+                "fetch", "--symbols", "RELIANCE", "--offline", raw_dir,
+                "--days", "5", "--now", "2026-12-11 16:00", "--out", bdir, "--json",
+            ])
+            self.assertEqual(rc, 0, err)
+            manifest = json.loads(out)
+            self.assertEqual(manifest["sessions"], expected_days)
+            self.assertEqual(manifest["symbols"], ["RELIANCE"])
+            self.assertEqual(len(manifest["pulse_symbols"]), 3)
+
+            feed = replay.SnapshotFeed(bdir)
+            t_utc = replay.parse_now("2026-12-07 09:35")
+            fdir = os.path.join(d, "feed")
+            snap = feed.materialize_tick(t_utc, fdir, interval="5m")
+            self.assertEqual(feed.verify_no_lookahead(snap["written"], t_utc), [])
+
+            # Inject a future bar timestamp and confirm look-ahead guard catches it
+            p_intra = os.path.join(snap["intraday_dir"], "RELIANCE.json")
+            doc = replay._read_json_maybe_gz(p_intra)
+            doc["chart"]["result"][0]["timestamp"].append(replay.ts_of(t_utc) + 600)
+            replay._write_json(p_intra, doc)
+            violations = feed.verify_no_lookahead([(p_intra, "5m")], t_utc)
+            self.assertTrue(violations)
+            self.assertIn("bar end", violations[0])
+
+    def test_refuses_live_config_paper_false(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw_dir = os.path.join(d, "raw")
+            bdir = os.path.join(d, "bundle")
+            rdir = os.path.join(d, "run")
+            _make_replay_fixture_dir(raw_dir)
+            replay.build_bundle(["RELIANCE"], bdir, days=5, offline_dir=raw_dir,
+                                now_utc=replay.parse_now("2026-12-11 16:00"))
+            live_cfg = os.path.join(d, "live.json")
+            with open(live_cfg, "w", encoding="utf-8") as fh:
+                json.dump({"budget": 100000, "paper": False}, fh)
+            rc, _, err = run_replay_cli(["run", "--bundle", bdir, "--out", rdir, "--config", live_cfg])
+            self.assertEqual(rc, 2)
+            self.assertIn("paper", err.lower())
+
+    def test_five_day_auto_replay_surfaces_issues_and_reconciles_eod(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw_dir = os.path.join(d, "raw")
+            bdir = os.path.join(d, "bundle")
+            rdir = os.path.join(d, "run")
+            _make_replay_fixture_dir(raw_dir)
+            replay.build_bundle(["RELIANCE"], bdir, days=5, offline_dir=raw_dir,
+                                now_utc=replay.parse_now("2026-12-11 16:00"))
+
+            summary = replay.run_replay(
+                bundle_dir=bdir, run_dir=rdir, speed=0.0, mode="auto",
+                target_rule="2R", tm_replays=200, quiet=True,
+            )
+            self.assertEqual(summary["metrics"]["sessions_replayed"], 5)
+            self.assertEqual(summary["metrics"]["trades_entered"], 4)
+            self.assertEqual(summary["metrics"]["trades_exited"], 4)
+            self.assertEqual(summary["issue_counts"]["CRITICAL"], 0)
+            self.assertGreater(summary["metrics"]["daily_hits"], 0)
+
+            # Verify all three exit reasons occurred across the 4 traded days
+            reasons = summary["metrics"]["exits_by_reason"]
+            self.assertEqual(reasons["stop"], 2)     # Mon (intrabar wick) + Fri (clean close stop)
+            self.assertEqual(reasons["target"], 1)   # Tue (2R target hit)
+            self.assertEqual(reasons["flat_by"], 1)  # Wed (15:15 flat_by)
+
+            # Verify zero open MIS positions at EOD on every day
+            for ds in summary["metrics"]["day_summaries"]:
+                self.assertEqual(ds["open_positions"], {})
+
+            # Verify Monday's close-only alert miss was flagged as HIGH / execution
+            issues_doc = replay._read_json_maybe_gz(os.path.join(rdir, "issues.json"))
+            titles = [it["title"] for it in issues_doc["issues"]]
+            self.assertTrue(any("Intrabar stop breach missed" in t for t in titles), titles)
+
+            # Verify report CLI filters by --min-severity
+            rc_rep, rep_out, err_rep = run_replay_cli(["report", "--run", rdir, "--min-severity", "HIGH"])
+            self.assertEqual(rc_rep, 0, err_rep)
+            self.assertIn("1-Week Historical Replay Report", rep_out)
+            self.assertIn("Intrabar stop breach missed", rep_out)
+            self.assertTrue(os.path.isfile(os.path.join(rdir, "events.jsonl")))
+            self.assertTrue(os.path.isfile(os.path.join(rdir, "report.md")))
+
+    def test_configurable_speed_pacing_and_interactive_mode(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw_dir = os.path.join(d, "raw")
+            bdir = os.path.join(d, "bundle")
+            rdir = os.path.join(d, "run")
+            expected_days = _make_replay_fixture_dir(raw_dir)
+            replay.build_bundle(["RELIANCE"], bdir, days=5, offline_dir=raw_dir,
+                                now_utc=replay.parse_now("2026-12-11 16:00"))
+
+            sleeps = []
+            # Scripted interactive responses: Mon trigger -> decline ("n"), Tue trigger -> approve ("y"),
+            # Tue exit -> switch to auto ("c") so the session finishes automatically.
+            answers = iter(["n", "y", "c"])
+            summary = replay.run_replay(
+                bundle_dir=bdir, run_dir=rdir, dates=expected_days[:2], speed=60.0, mode="interactive",
+                target_rule="2R", skip_timemachine=True, quiet=True,
+                input_fn=lambda _p: next(answers, "y"),
+                sleep_fn=sleeps.append,
+            )
+            # 2 days * 75 5m ticks = 150 sleeps of 300/60 = 5.0 seconds each
+            self.assertEqual(len(sleeps), 150)
+            self.assertTrue(all(abs(s - 5.0) < 1e-9 for s in sleeps))
+            # Mon declined, Tue entered & exited at target
+            self.assertEqual(summary["metrics"]["trades_entered"], 1)
+            self.assertEqual(summary["metrics"]["trades_exited"], 1)
+            self.assertEqual(summary["metrics"]["exits_by_reason"]["target"], 1)
+
+    def test_stale_trigger_rejected_and_strategy_filters_gate_entries(self):
+        with tempfile.TemporaryDirectory() as d:
+            raw_dir = os.path.join(d, "raw")
+            bdir = os.path.join(d, "bundle")
+            expected_days = _make_replay_fixture_dir(raw_dir)
+            # Add a second symbol TCS that ALSO breaks out at 09:35 on Mon (so while RELIANCE is open
+            # 09:35..09:45, TCS's 09:35 trigger becomes stale by 09:50 and MUST NOT be chased!)
+            rel_doc = replay._read_json_maybe_gz(os.path.join(raw_dir, "5m", "RELIANCE.json.gz"))
+            tcs_doc = json.loads(json.dumps(rel_doc))
+            tcs_doc["chart"]["result"][0]["meta"]["symbol"] = "TCS.NS"
+            replay._write_json(os.path.join(raw_dir, "5m", "TCS.json.gz"), tcs_doc, compress=True)
+            replay.build_bundle(["RELIANCE", "TCS"], bdir, days=5, offline_dir=raw_dir,
+                                now_utc=replay.parse_now("2026-12-11 16:00"))
+
+            # 1. Stale trigger rejection: on Mon, RELIANCE enters at 09:35 and stops out at 09:45;
+            #    TCS's 09:35 breakout is 15 min stale at 09:50 and must be skipped as stale_trigger.
+            r1 = os.path.join(d, "run_stale")
+            s1 = replay.run_replay(
+                bundle_dir=bdir, run_dir=r1, dates=[expected_days[0]], speed=0.0, mode="auto",
+                target_rule="2R", skip_timemachine=True, quiet=True,
+            )
+            self.assertEqual(s1["metrics"]["trades_entered"], 1)
+            self.assertGreaterEqual(s1["metrics"]["filtered_out"].get("stale_trigger", 0), 1)
+
+            # 2. min_stop_pct filter: RELIANCE stop is (1285-1275)/1285 = 0.78%; setting min_stop_pct=1.0 skips it
+            r2 = os.path.join(d, "run_stop")
+            s2 = replay.run_replay(
+                bundle_dir=bdir, run_dir=r2, dates=[expected_days[1]], speed=0.0, mode="auto",
+                target_rule="2R", min_stop_pct=1.0, skip_timemachine=True, quiet=True,
+            )
+            self.assertEqual(s2["metrics"]["trades_entered"], 0)
+            self.assertGreaterEqual(s2["metrics"]["filtered_out"].get("narrow_stop", 0), 1)
+
+            # 3. max_vix filter: fixture India VIX is ~14.5+; setting max_vix=12.0 pauses entries all day
+            r3 = os.path.join(d, "run_vix")
+            s3 = replay.run_replay(
+                bundle_dir=bdir, run_dir=r3, dates=[expected_days[1]], speed=0.0, mode="auto",
+                target_rule="2R", max_vix=12.0, skip_timemachine=True, quiet=True,
+            )
+            self.assertEqual(s3["metrics"]["trades_entered"], 0)
+            self.assertEqual(s3["metrics"]["filtered_out"].get("pulse_vix"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

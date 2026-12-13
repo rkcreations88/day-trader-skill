@@ -245,7 +245,12 @@ def yahoo_url(sym, host=YAHOO_HOSTS[0]):
         host, urllib.parse.quote(ysym, safe="."))
 
 
-def parse_yahoo(text, sym):
+INTRADAY_STEPS = {
+    "1m": 60, "2m": 120, "5m": 300, "15m": 900, "30m": 1800, "60m": 3600, "1h": 3600,
+}
+
+
+def parse_yahoo(text, sym, now_utc=None):
     ns = normalize_symbol(sym)
     try:
         data = json.loads(text)
@@ -255,14 +260,51 @@ def parse_yahoo(text, sym):
     if not res:
         err = (data.get("chart") or {}).get("error") or {}
         raise AlertError("Yahoo has no data for %s: %s" % (ns, err.get("description", "unknown symbol")))
-    m = res[0].get("meta", {})
+    r0 = res[0] or {}
+    m = r0.get("meta", {})
+    q = (r0.get("indicators", {}).get("quote") or [{}])[0] or {}
+    stamps = r0.get("timestamp") or []
+    gran = str(m.get("dataGranularity") or "").lower()
+    step_sec = INTRADAY_STEPS.get(gran)
+    if now_utc is not None and step_sec and len(stamps) > 1:
+        now_ts = int((now_utc - datetime.datetime(1970, 1, 1)).total_seconds())
+        closes_arr = q.get("close") or []
+        opens_arr = q.get("open") or []
+        highs_arr = q.get("high") or []
+        lows_arr = q.get("low") or []
+        bars = []
+        for i, ts in enumerate(stamps):
+            if ts is None or i >= len(closes_arr) or closes_arr[i] is None:
+                continue
+            close_ts = int(ts) + step_sec
+            if close_ts <= now_ts:
+                c_val = float(closes_arr[i])
+                o_val = float(opens_arr[i]) if i < len(opens_arr) and opens_arr[i] is not None else c_val
+                h_val = float(highs_arr[i]) if i < len(highs_arr) and highs_arr[i] is not None else c_val
+                l_val = float(lows_arr[i]) if i < len(lows_arr) and lows_arr[i] is not None else c_val
+                bars.append((int(ts), close_ts, o_val, h_val, l_val, c_val))
+        if not bars:
+            raise AlertError("Yahoo has no closed %s bar for %s at or before %s"
+                             % (gran, ns, to_ist(now_utc).strftime("%Y-%m-%d %H:%M IST")))
+        last = bars[-1]
+        last_day = to_ist(datetime.datetime.fromtimestamp(last[0], datetime.timezone.utc).replace(tzinfo=None)).date()
+        day_bars = [b for b in bars
+                    if to_ist(datetime.datetime.fromtimestamp(b[0], datetime.timezone.utc).replace(tzinfo=None)).date() == last_day]
+        prior_bars = [b for b in bars
+                      if to_ist(datetime.datetime.fromtimestamp(b[0], datetime.timezone.utc).replace(tzinfo=None)).date() < last_day]
+        prev_close = prior_bars[-1][5] if prior_bars else (m.get("previousClose") or m.get("chartPreviousClose"))
+        when = datetime.datetime.fromtimestamp(last[1], datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        return {"symbol": ns, "price": last[5], "open": day_bars[0][2] if day_bars else last[2],
+                "high": max(b[3] for b in day_bars) if day_bars else last[3],
+                "low": min(b[4] for b in day_bars) if day_bars else last[4],
+                "prev_close": prev_close, "time": when,
+                "currency": m.get("currency") or "INR", "source": "yahoo"}
     price = m.get("regularMarketPrice")
     if price is None:
         raise AlertError("Yahoo has no price for %s" % ns)
     t = m.get("regularMarketTime")
     when = (datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             if t else "")
-    q = (res[0].get("indicators", {}).get("quote") or [{}])[0]
     opens = [x for x in (q.get("open") or []) if x is not None]
     return {"symbol": ns, "price": float(price), "open": opens[0] if opens else None,
             "high": m.get("regularMarketDayHigh"), "low": m.get("regularMarketDayLow"),
@@ -326,7 +368,7 @@ def _offline_text(folder, source, sym):
     raise AlertError("no offline quote file %s" % os.path.join(folder, "%s-%s.json" % (source, ns)))
 
 
-def get_quotes(symbols, source="yahoo", offline=None, pause=PAUSE):
+def get_quotes(symbols, source="yahoo", offline=None, pause=PAUSE, now_utc=None):
     quotes, errors = {}, []
     for i, sym in enumerate(symbols):
         ns = normalize_symbol(sym)
@@ -337,7 +379,7 @@ def get_quotes(symbols, source="yahoo", offline=None, pause=PAUSE):
                 if i and pause:
                     _sleep(pause)
                 text = fetch_yahoo(ns)
-            quotes[ns] = parse_yahoo(text, ns)
+            quotes[ns] = parse_yahoo(text, ns, now_utc=now_utc if offline else None)
         except AlertError as e:
             errors.append(str(e))
     return quotes, errors
@@ -495,14 +537,15 @@ def evaluate(rules, quotes, status, state, now_utc):
         p = q["price"]
         if typ in ("above", "below"):
             hit = p >= r["price"] if typ == "above" else p <= r["price"]
-            if hit and rid not in rung:
+            already_rung = _rang_today(rung.get(rid), today) if r.get("date") else (rid in rung)
+            if hit and not already_rung:
                 word = "at or above" if typ == "above" else "at or below"
                 label = {"stop": "stop", "target": "target"}.get(r["type"], "alert level")
                 rings.append({"id": rid, "symbol": sym, "message": "%s %s \u20b9%.2f: %s your %s \u20b9%s%s."
                               % (sym, "is" if status["open"] else "last", p, word, label, _n(r["price"]),
                                  (" (" + r["note"] + ")") if r.get("note") else "")})
                 rung[rid] = stamp
-            elif not hit and rid in rung and r.get("rearm"):
+            elif not hit and already_rung and r.get("rearm"):
                 del rung[rid]
         elif typ == "pct_move":
             ref = r.get("ref") or q.get("prev_close") or q.get("open")
@@ -591,7 +634,7 @@ def cmd_quote(a):
     if not syms:
         raise AlertError("which NSE symbols? alerts.py quote RELIANCE TCS, or --holdings")
     now = parse_now(a.now)
-    quotes, errors = get_quotes(syms, a.source, a.offline)
+    quotes, errors = get_quotes(syms, a.source, a.offline, now_utc=now if (a.offline and a.now) else None)
     if a.write and quotes:
         write_prices(a.write, quotes, now, a.source)
     if a.json:
@@ -622,7 +665,8 @@ def cmd_check(a):
     status = market_status(now, cfg=cfg)
     watched = [r for r in rules if active(r, status["date"])]
     syms = _dedupe([normalize_symbol(str(r.get("symbol", ""))) for r in watched if r.get("type") not in NO_QUOTE])
-    quotes, errors = (get_quotes(syms, a.source, a.offline) if syms else ({}, []))
+    quotes, errors = (get_quotes(syms, a.source, a.offline, now_utc=now if (a.offline and a.now) else None)
+                      if syms else ({}, []))
     state = _read(a.state, {})
     rings, state = evaluate(rules, quotes, status, state, now)
     if not a.no_write:
