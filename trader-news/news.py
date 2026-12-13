@@ -38,6 +38,7 @@ import datetime as _dt
 import email.utils
 import gzip
 import hashlib
+import http.client
 import json
 import os
 import re
@@ -54,6 +55,13 @@ SPARK = "https://%s.finance.yahoo.com/v7/finance/spark?symbols=%s&range=5d&inter
 NSE_ANN_RSS = "https://nsearchives.nseindia.com/content/RSS/Online_announcements.xml"
 NSE_BM_RSS = "https://nsearchives.nseindia.com/content/RSS/Board_Meetings.xml"
 BROWSER_UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0-nse; +https://github.com/rkcreations88/day-trader-skill)"
+# nsearchives.nseindia.com drops requests whose User-Agent is not a desktop browser.
+NSE_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/csv,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 IST_OFFSET = _dt.timedelta(hours=5, minutes=30)
 IST_TZ = _dt.timezone(IST_OFFSET)
 KEEP_DAYS = 30
@@ -87,6 +95,7 @@ KEYWORDS = [
     ("macro", r"\bRBI\b|\bMPC\b|\brepo rate\b|\bCPI\b|\binflation\b|\bGDP\b|\bGST\b|\bNifty\b|\bSensex\b|\bFII\b|\bDII\b|\brupee\b|\bcrude\b"),
 ]
 
+LEGAL_WORDS = {"limited", "ltd", "pvt", "private", "the"}
 CORP_SUFFIX = re.compile(
     r"\b(?:limited|ltd|private|pvt|india|indian|corporation|corp|enterprises?|industries|holdings?|company|co)\b\.?",
     re.I,
@@ -221,7 +230,8 @@ class Fetcher(object):
         if gap < self.pause:
             time.sleep(self.pause - gap)
         self._last = time.time()
-        headers = {"User-Agent": BROWSER_UA, "Accept-Encoding": "gzip"}
+        headers = dict(NSE_HEADERS) if "nseindia.com" in url else {"User-Agent": BROWSER_UA}
+        headers["Accept-Encoding"] = "gzip"
         req = urllib.request.Request(url, headers=headers)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
@@ -233,6 +243,8 @@ class Fetcher(object):
             raise NewsError("HTTP %s for %s" % (exc.code, url))
         except urllib.error.URLError as exc:
             raise NewsError("could not reach %s: %s" % (url, exc.reason))
+        except (http.client.HTTPException, OSError) as exc:
+            raise NewsError("could not read %s: %s" % (url, exc or type(exc).__name__))
 
 
 # ---------------------------------------------------------------- parsing
@@ -265,9 +277,20 @@ def parse_rss(data, ticker):
     return out
 
 
-def _norm_company(text):
+def _short_name(text):
+    """Loose name for spotting headline mentions ("Reliance" for Reliance Industries Ltd)."""
     s = CORP_SUFFIX.sub(" ", (text or "").lower())
     return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
+
+
+def _norm_company(text):
+    """Exact-match key for a company name: drop only legal-form words (Limited, Ltd, Pvt, The).
+
+    Words like India, Indian, Bank or Industries are kept: "Bank of India", "State Bank of India"
+    and "Indian Bank" are different companies.
+    """
+    s = (text or "").lower().replace("&", " and ")
+    return " ".join(w for w in re.sub(r"[^a-z0-9]+", " ", s).split() if w not in LEGAL_WORDS)
 
 
 def _match_nse_symbol(title, desc, link, watch):
@@ -282,7 +305,7 @@ def _match_nse_symbol(title, desc, link, watch):
             continue
         if cname:
             cn = _norm_company(cname)
-            if cn and len(cn) >= 4 and len(title_norm) >= 4 and (cn == title_norm or cn in title_norm or title_norm in cn):
+            if cn and cn == title_norm:
                 matched.append(sym)
                 continue
         if len(sym) >= 3 and re.search(r"(?<![A-Z0-9])%s(?![A-Z0-9])" % re.escape(sym), hay_upper):
@@ -394,7 +417,7 @@ def mention_patterns(watch):
         alts = [r"\(%s\)" % re.escape(t), r"\bNSE\s*:\s*%s\b" % re.escape(t),
                 r"\b%s\.NS\b" % re.escape(t)]
         if name:
-            cn = _norm_company(name)
+            cn = _short_name(name)
             if len(cn) >= 4:
                 alts.append(r"\b%s\b" % re.escape(cn).replace(r"\ ", r"[\s-]+"))
         pats[t] = re.compile("|".join(alts), re.I)

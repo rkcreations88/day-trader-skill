@@ -155,5 +155,39 @@ class InsidersTest(unittest.TestCase):
         self.assertIsNone(rows[0]["symbol"])
 
 
+
+class NseFetching(unittest.TestCase):
+    def test_download_sends_browser_headers_and_wraps_read_timeouts(self):
+        import unittest.mock as mock
+        seen = []
+
+        def fake_urlopen(req, timeout=None):
+            seen.append(req)
+            raise TimeoutError("The read operation timed out")
+
+        with mock.patch.object(ins.urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(ins.InsiderError):
+                ins.download(ins.BULK_URL)
+        self.assertIn("Chrome/", seen[0].get_header("User-agent"))
+
+
+
+class CompanyMatching(unittest.TestCase):
+    def test_filings_map_and_filter_by_exact_company_or_whole_symbol(self):
+        rss = ("<rss><channel>"
+               "<item><title>Bank of India</title><description>x</description><link>a</link></item>"
+               "<item><title>State Bank of India</title><description>x</description><link>b</link></item>"
+               "<item><title>Voltas Limited</title><description>x</description><link>c</link></item>"
+               "</channel></rss>").encode("utf-8")
+        name_to_sym = {ins._norm_company("State Bank of India"): "SBIN"}
+        rows = ins.parse_disclosure_rss(rss, "pit", name_to_sym)
+        self.assertEqual([r["symbol"] for r in rows], [None, "SBIN", None])
+        self.assertEqual([r["company"] for r in ins.filter_filings(rows, symbols=["SBIN"])],
+                         ["State Bank of India"])
+        self.assertEqual(ins.filter_filings(rows, symbols=["LT"]), [])
+        self.assertEqual([r["company"] for r in ins.filter_filings(rows, symbols=["VOLTAS"])],
+                         ["Voltas Limited"])
+
+
 if __name__ == "__main__":
     unittest.main()

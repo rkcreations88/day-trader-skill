@@ -3,7 +3,7 @@ name: trader-insiders
 description: >-
   NSE Bulk/Block Deals, SEBI Insider Disclosures & FII/DII Flows Tracker.
   Reads official public NSE archives (zero API keys): daily Bulk Deals (>0.5%
-  equity), Block Deals (institutional block window >= ₹10 Cr), SEBI PIT
+  equity), Block Deals (institutional block window, min order ₹25 Cr), SEBI PIT
   Insider Trading disclosures (promoters, directors, KMP), SEBI SAST Reg 29
   substantial acquisition filings, and daily NSE Participant-wise Open
   Interest (FII, DII, Pro, Client index-futures long/short % and net
@@ -25,8 +25,9 @@ backdrop before trading.
 
 Everything here is a **public post-trade disclosure**, never inside
 information. Bulk and block deals are published after the close (or after
-the block window); SEBI PIT insider disclosures are filed within 2 trading
-days of the trade. Say that plainly every time.
+the block window); under SEBI PIT the insider tells the company within 2
+trading days and the company tells NSE within 2 more, so a filing can appear
+up to ~4 trading days after the trade. Say that plainly every time.
 
 Tool in this folder (standard library Python, zero API keys):
 
@@ -44,7 +45,7 @@ python3 "${CLAUDE_SKILL_DIR}/insiders.py" new                            # only 
 | feed / file | what |
 | --- | --- |
 | `nsearchives.nseindia.com/content/equities/bulk.csv` | NSE daily Bulk Deals (>0.5% of equity shares) |
-| `nsearchives.nseindia.com/content/equities/block.csv` | NSE daily Block Deals (institutional block window) |
+| `nsearchives.nseindia.com/content/equities/block.csv` | NSE daily Block Deals (institutional block window, min order ₹25 Cr since Dec 2025) |
 | `nsearchives.nseindia.com/content/RSS/Insider_Trading.xml` | SEBI PIT promoter/director/KMP disclosures |
 | `nsearchives.nseindia.com/content/RSS/Sast_Regulation29.xml` | SEBI SAST Reg 29 (>=5% or +-2% change) disclosures |
 | `nsearchives.nseindia.com/content/nsccl/fao_participant_oi_<DDMMYYYY>.csv` | Daily FII / DII / Pro / Client derivatives open interest |

@@ -198,27 +198,41 @@ def has_exit_legs(order):
     return isinstance(order.get("stop_loss"), dict) or isinstance(order.get("take_profit"), dict)
 
 
-def max_loss(order):
-    """(gross_inr, net_inr, stop) lost if the stop fills at trigger price."""
+def stop_prices(order):
+    """(trigger, worst fill) of the protective stop. An SL (stop-limit) leg can fill anywhere
+    down to its limit price, so that limit is the worst case; SL-M or a plan stop fill near the trigger."""
     sl = order.get("stop_loss") if isinstance(order.get("stop_loss"), dict) else {}
     plan = order.get("plan") if isinstance(order.get("plan"), dict) else {}
-    stop = _f(sl.get("trigger_price")) or _f(plan.get("stop"))
+    trigger = _f(sl.get("trigger_price")) or _f(plan.get("stop"))
+    worst = trigger
+    if trigger and str(sl.get("order_type") or "SL").upper() == "SL" and _f(sl.get("price")):
+        worst = _f(sl["price"])
+    return trigger, worst
+
+
+def max_loss(order):
+    """(gross_inr, net_inr, stop trigger) lost if the stop leg fills at its worst price (the SL limit)."""
+    plan = order.get("plan") if isinstance(order.get("plan"), dict) else {}
+    stop, worst = stop_prices(order)
     q = order_qty(order)
     if not stop or not q:
         return None, None, stop
     otype = str(order.get("order_type") or "MARKET").upper()
     if otype == "LIMIT" and _f(order.get("price")):
         entry = _f(order["price"])
-    elif _f(plan.get("max_loss")) is not None:
-        gross = round(_f(plan["max_loss"]), 2)
-        net = round(_f(plan["net_max_loss"]), 2) if _f(plan.get("net_max_loss")) is not None else gross
-        return gross, net, stop
     else:
         entry = _f(plan.get("entry"))
     if not entry:
-        return None, None, stop
-    gross = round(q * int(round(abs(entry - stop) * 100)) / 100.0, 2)
-    ch = _f((order.get("charges") or {}).get("total")) or 0.0
+        if _f(plan.get("max_loss")) is None:
+            return None, None, stop
+        gross = round(_f(plan["max_loss"]), 2)
+        net = round(_f(plan["net_max_loss"]), 2) if _f(plan.get("net_max_loss")) is not None else gross
+        return gross, net, stop
+    gross = round(q * int(round(abs(entry - worst) * 100)) / 100.0, 2)
+    if _f(plan.get("max_loss")) is not None and _f(plan.get("net_max_loss")) is not None:
+        ch = _f(plan["net_max_loss"]) - _f(plan["max_loss"])  # charges at the stop, from trader-budget
+    else:
+        ch = _f((order.get("charges") or {}).get("total")) or 0.0
     return gross, round(gross + ch, 2), stop
 
 
@@ -253,8 +267,14 @@ def plain_parts(order):
     ch = order.get("charges") if isinstance(order.get("charges"), dict) else {}
     plan = order.get("plan") if isinstance(order.get("plan"), dict) else {}
     if gross is not None:
-        parts.append("max loss about %s gross (%s net incl. Indian charges) if stop fills at %s "
-                     "(can fill worse on a gap or circuit lock)" % (_money(gross), _money(net), _money(stop)))
+        _, worst = stop_prices(order)
+        if worst is not None and stop is not None and abs(worst - stop) > 0.004:
+            parts.append("max loss up to %s gross (%s net incl. Indian charges) if the SL fills at its %s limit "
+                         "(trigger %s); if price gaps or locks past the limit the SL does not fill and you "
+                         "must exit by hand" % (_money(gross), _money(net), _money(worst), _money(stop)))
+        else:
+            parts.append("max loss about %s gross (%s net incl. Indian charges) if stop fills at %s "
+                         "(can fill worse on a gap or circuit lock)" % (_money(gross), _money(net), _money(stop)))
     if ch.get("total") is not None:
         be = plan.get("breakeven") or ch.get("breakeven")
         be_s = (", breakeven %s" % _money(be)) if be else ""
@@ -418,8 +438,8 @@ def ticket_json(order, idx, cfg, risk, state, today):
 
 # ---------------------------------------------------------------- fills -> portfolio
 
-def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date):
-    """Record a filled NSE order in trader/portfolio.json (INR cash & shares)."""
+def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date, product=None):
+    """Record a filled NSE order in trader/portfolio.json (INR cash & shares, lots tagged MIS/CNC)."""
     pf = read_json(portfolio_path, "portfolio", required=False)
     if pf is None:
         budget = cfg.get("budget")
@@ -444,7 +464,10 @@ def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date):
             pos = {"tradingsymbol": symbol, "ticker": symbol, "exchange": "NSE", "shares": 0, "lots": []}
             pf["positions"].append(pos)
         lots = pos.setdefault("lots", [])
-        lots.append({"id": "%s-%d" % (symbol, len(lots) + 1), "date": date, "shares": qty, "cost": cost})
+        lot = {"id": "%s-%d" % (symbol, len(lots) + 1), "date": date, "shares": qty, "cost": cost}
+        if product:
+            lot["product"] = str(product).upper()
+        lots.append(lot)
         pos["shares"] = int(round(float(pos.get("shares", 0)) + qty))
         pf["cash"] = round(float(pf.get("cash", 0)) - cost, 2)
     else:
@@ -452,7 +475,11 @@ def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date):
             raise TicketError("cannot record selling %d %s: portfolio holds %s"
                               % (qty, symbol, pos.get("shares", 0) if pos else 0))
         left = float(qty)
-        for lot in sorted(pos.get("lots", []), key=lambda l: l.get("date", "")):
+        prod = str(product).upper() if product else None
+        # sell the same product's lots first (MIS before CNC for an MIS exit), then untagged, then the rest
+        rank = (lambda l: 0 if l.get("product") == prod else 1 if not l.get("product") else 2) if prod \
+            else (lambda l: 0)
+        for lot in sorted(pos.get("lots", []), key=lambda l: (rank(l), l.get("date", ""))):
             if left <= 1e-9:
                 break
             take = min(left, float(lot["shares"]))
@@ -467,6 +494,23 @@ def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date):
         pf["cash"] = round(float(pf.get("cash", 0)) + cost, 2)
     write_json(portfolio_path, pf)
     return pf
+
+
+def held_by_product(pf, sym):
+    """{product: shares} for one symbol in trader/portfolio.json; None = lots recorded without a product."""
+    out = {}
+    for p in (pf or {}).get("positions", []):
+        if normalize_symbol(str(p.get("tradingsymbol") or p.get("ticker") or p.get("symbol") or "")) != sym:
+            continue
+        lots = p.get("lots") or []
+        if lots:
+            for lot in lots:
+                k = str(lot["product"]).upper() if lot.get("product") else None
+                out[k] = out.get(k, 0) + (_f(lot.get("shares")) or 0)
+        else:
+            k = str(p["product"]).upper() if p.get("product") else None
+            out[k] = out.get(k, 0) + (_f(p.get("shares", p.get("qty", p.get("quantity")))) or 0)
+    return out
 
 
 def log_fill(state_path, now, today, symbol, side, qty, price):
@@ -605,7 +649,8 @@ def cmd_result(a):
         new["note"] = a.note
     filled = a.status == "placed" and a.filled_qty and a.filled_price
     if filled:
-        apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today)
+        apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today,
+                   order.get("product"))
     state["orders"].append(new)
     write_json(a.state, state)
     print("Recorded order %d as %s." % (a.index, a.status))
@@ -628,7 +673,7 @@ def cmd_fill(a):
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
         raise TicketError("--date wants a date like 2026-12-11")
     sym = normalize_symbol(a.symbol)
-    pf = apply_fill(a.portfolio, cfg, sym, a.side, a.qty, a.price, date)
+    pf = apply_fill(a.portfolio, cfg, sym, a.side, a.qty, a.price, date, a.product)
     log_fill(a.state, now, date, sym, a.side, a.qty, a.price)
     print("Recorded %s %s NSE:%s at %s on %s in %s. Cash now %s." % (
         a.side.upper(), a.qty, sym, _money(a.price), date, a.portfolio, _money(pf["cash"])))
@@ -640,24 +685,33 @@ def cmd_flatten(a):
     sym = normalize_symbol(a.symbol)
     now, today = _clock(a)
     source = "broker positions (get_positions)"
+    plan = read_json(a.plan, "plan", required=False) or {}
+    plan_ok = normalize_symbol(str(plan.get("symbol", ""))) == sym
+    flat_by = (plan.get("flat_by") if plan_ok else None) or cfg.get("flat_by") or "15:15"
+    pf = read_json(a.portfolio, "portfolio", required=False) or {}
+    held = held_by_product(pf, sym)
+    tagged = {k: v for k, v in held.items() if k}
+    if a.product:
+        prod = a.product.upper()
+    elif plan_ok and plan.get("product"):
+        prod = str(plan["product"]).upper()
+    elif len(tagged) == 1 and not held.get(None):
+        prod = next(iter(tagged))
+    else:
+        prod = str(cfg.get("product") or "MIS").upper()
+    other = {k: v for k, v in tagged.items() if k != prod and v > 0}
     if a.qty is not None:
         qty = _f(a.qty)
         if qty is None or qty <= 0 or abs(qty - round(qty)) > 1e-9:
             raise TicketError("--qty wants whole NSE shares held, like --qty 50")
         qty = int(round(qty))
     else:
-        pf = read_json(a.portfolio, "portfolio", required=False) or {}
-        qty_f = sum(_f(p.get("shares", p.get("qty", p.get("quantity")))) or 0 for p in pf.get("positions", [])
-                    if normalize_symbol(str(p.get("tradingsymbol") or p.get("ticker") or p.get("symbol") or "")) == sym)
+        qty_f = held.get(prod, 0) + held.get(None, 0)
         source = a.portfolio
         if qty_f <= 1e-9:
-            raise TicketError("nothing to flatten: no %s shares in %s. Check get_positions and pass --qty if held"
-                              % (sym, a.portfolio))
+            raise TicketError("nothing to flatten: no %s %s shares in %s. Check get_positions and pass --qty "
+                              "(and --product) if held" % (sym, prod, a.portfolio))
         qty = int(round(qty_f))
-    plan = read_json(a.plan, "plan", required=False) or {}
-    flat_by = (plan.get("flat_by") if normalize_symbol(str(plan.get("symbol", ""))) == sym else None) \
-        or cfg.get("flat_by") or "15:15"
-    prod = str(a.product or plan.get("product") or cfg.get("product") or "MIS").upper()
     order = {
         "variety": "regular",
         "exchange": "NSE",
@@ -689,6 +743,9 @@ def cmd_flatten(a):
                                             % (replaced, "" if replaced == 1 else "s")) if replaced else ""))
     if a.qty is None:
         print("The qty comes from %s. Verify open qty in Kite before confirming live." % source)
+    if other:
+        print("Leaves %s untouched (a different product; flatten it separately with --product)."
+              % ", ".join("%s %s shares" % (_str_num(v), k) for k, v in sorted(other.items())))
     print("Next:")
     print("  1. Cancel any open SL or Target SELL orders for NSE:%s first so you do not accidentally go short." % sym)
     print("  2. trader-risk: check.py (exits are never blocked by daily limits or the entry window).")
@@ -756,6 +813,7 @@ def main(argv=None):
     p.add_argument("--qty", required=True)
     p.add_argument("--price", required=True)
     p.add_argument("--date", help="YYYY-MM-DD (default: today IST)")
+    p.add_argument("--product", choices=["MIS", "CNC"], help="tag the lot (flatten sells only matching lots)")
     p.add_argument("--now")
     p.add_argument("--portfolio", default="trader/portfolio.json")
     p.add_argument("--config", default="trader/config.json")

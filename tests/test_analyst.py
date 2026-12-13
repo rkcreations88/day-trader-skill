@@ -72,7 +72,7 @@ class Cli(unittest.TestCase):
                 fh.write("RELIANCE|Reliance Industries Limited\nHDFCBANK|HDFC Bank Limited\n")
             mpath = os.path.join(tmp, "metrics.json")
             code, out, err = run(["RELIANCE", "HDFCBANK", "--offline", DIR, "--universe", ufile,
-                                  "--metrics", mpath])
+                                  "--metrics", mpath, "--today", "2026-12-12"])
             self.assertEqual(code, 0, err)
             self.assertIn("INR Crores", out)
             self.assertIn("Q2 FY27", out)
@@ -85,6 +85,12 @@ class Cli(unittest.TestCase):
             self.assertEqual(data["currency"], "INR")
             syms = [r["symbol"] for r in data["companies"]]
             self.assertEqual(syms, ["HDFCBANK", "RELIANCE"])
+            # HDFCBANK's Yahoo data stops at Q1 FY26 (2025-06-30): flagged; RELIANCE (Q2 FY27) is current
+            self.assertIn("STALE: Yahoo's figures stop at Q1 FY26", out)
+            self.assertEqual(out.count("STALE:"), 1)
+            stale = {r["symbol"]: r["stale_note"] for r in data["companies"]}
+            self.assertIsNotNone(stale["HDFCBANK"])
+            self.assertIsNone(stale["RELIANCE"])
 
             code2, out2, err2 = run(["RELIANCE", "--offline", DIR, "--json", "--quarters", "4"])
             self.assertEqual(code2, 0, err2)
@@ -130,6 +136,31 @@ class Cli(unittest.TestCase):
         self.assertEqual(doc["currency"], "INR")
         syms = sorted(r["symbol"] for r in doc["companies"])
         self.assertEqual(syms, ["HDFCBANK", "ICICIBANK", "INFY", "RELIANCE", "TCS"])
+
+
+
+class NseFetching(unittest.TestCase):
+    def test_nse_gets_browser_headers_and_dropped_connections_become_facts_errors(self):
+        import http.client
+        import unittest.mock as mock
+        seen = []
+
+        def fake_urlopen(req, timeout=None):
+            seen.append(req)
+            raise http.client.RemoteDisconnected("Remote end closed connection without response")
+
+        with mock.patch.object(facts.urllib.request, "urlopen", fake_urlopen):
+            with self.assertRaises(facts.FactsError):
+                facts.Fetcher(pause=0).get_bytes(facts.NSE_FIN_RSS, "x")
+        self.assertIn("Chrome/", seen[0].get_header("User-agent"))
+
+
+
+class CompanyMatching(unittest.TestCase):
+    def test_rss_match_needs_the_same_company(self):
+        self.assertFalse(facts._rss_matches("Bank of India", "", "", "SBIN", "State Bank of India"))
+        self.assertTrue(facts._rss_matches("State Bank of India", "", "", "SBIN", "State Bank of India"))
+        self.assertTrue(facts._rss_matches("Infosys Ltd", "", "", "INFY", "Infosys Limited"))
 
 
 if __name__ == "__main__":

@@ -24,13 +24,14 @@ Whole shares only: NSE cash equities do not support fractional shares.
       cash           (budget minus the cash buffer) / entry
                      (and no more than cash in trader/portfolio.json, if present)
 
-Indian Equity Intraday (MIS) & Delivery (CNC) Charges (2026 NSE rates):
+Indian Equity Intraday (MIS) & Delivery (CNC) Charges (Zerodha 2026 rate card):
   - Brokerage: MIS = min(₹20, 0.03%) per executed order; CNC = ₹0 (Zerodha)
   - STT:       MIS = 0.025% on sell turnover; CNC = 0.1% on both buy & sell
-  - NSE txn:   0.00297% on total turnover
+  - Txn fee:   NSE 0.00307% (BSE 0.00375%) on total turnover
   - SEBI fee:  ₹10 per crore (0.0001%) on total turnover
   - Stamp:     MIS = 0.003% on buy turnover; CNC = 0.015% on buy turnover
   - GST:       18% on (brokerage + NSE txn + SEBI fee)
+  - DP charge: CNC = ₹15.34 per scrip on the day you sell (Zerodha, incl. GST)
 
 Weights mode (for CNC delivery allocation): split an INR budget across a list
 of NSE stocks by weight in whole shares (requires --prices or trader/prices.json).
@@ -242,18 +243,27 @@ def round_paise(x):
     return math.floor(float(x) * 100 + 0.5 + EPS) / 100.0
 
 
+# NSE tick bands since 15 Apr 2025 (F&O stocks, cash and F&O segments): (upper bound, tick).
+TICK_BANDS = ((1000.0, 0.05), (5000.0, 0.10), (10000.0, 0.50), (20000.0, 1.00), (None, 5.00))
+
+
 def tick_for(price):
-    """NSE cash equity tick size: ₹0.01 below ₹250, ₹0.05 at or above ₹250."""
-    return 0.01 if float(price) < 250.0 else 0.05
+    """NSE tick size: ₹0.01 under ₹250, then ₹0.05 / 0.10 / 0.50 / 1 / 5 by price band."""
+    p = float(price)
+    if p < 250.0:
+        return 0.01
+    for upto, tick in TICK_BANDS:
+        if upto is None or p <= upto:
+            return tick
 
 
-def round_tick(x):
-    step = tick_for(x)
+def round_tick(x, step=None):
+    step = step or tick_for(x)
     return round(math.floor(float(x) / step + 0.5 + EPS) * step, 2)
 
 
-def floor_tick(x):
-    step = tick_for(x)
+def floor_tick(x, step=None):
+    step = step or tick_for(x)
     return round(math.floor(float(x) / step + EPS) * step, 2)
 
 
@@ -282,8 +292,14 @@ def money(x):
     return "\u20b9" + "{:,.2f}".format(x)
 
 
-def indian_charges(buy_price, sell_price, qty, product="MIS"):
-    """Exact 2026 NSE round-trip charges in INR (Zerodha/standard discount broker rates)."""
+# Zerodha 2026 equity rate card (zerodha.com/charges): exchange txn fee by exchange, and the
+# flat DP charge (₹3.5 CDSL + ₹9.5 Zerodha + ₹2.34 GST) per scrip on a day delivery shares are sold.
+TXN_RATE = {"NSE": 0.0000307, "BSE": 0.0000375}
+DP_CHARGE_INR = 15.34
+
+
+def indian_charges(buy_price, sell_price, qty, product="MIS", exchange="NSE"):
+    """Round-trip charges in INR on Zerodha's 2026 equity rate card (incl. CNC DP charge)."""
     prod = str(product or "MIS").upper()
     q = int(qty)
     buy_val = round_paise(buy_price * q)
@@ -299,10 +315,11 @@ def indian_charges(buy_price, sell_price, qty, product="MIS"):
         brokerage = round_paise(b_buy + b_sell)
         stt = round_paise(0.00025 * sell_val)        # 0.025% sell side intraday
         stamp = round_paise(0.00003 * buy_val)       # 0.003% buy side
-    exchange_txn = round_paise(0.0000297 * turnover)  # NSE 0.00297%
+    exchange_txn = round_paise(TXN_RATE.get(str(exchange or "NSE").upper(), TXN_RATE["NSE"]) * turnover)
     sebi = round_paise(0.000001 * turnover)           # ₹10 / crore
     gst = round_paise(0.18 * (brokerage + exchange_txn + sebi))
-    total = round_paise(brokerage + stt + exchange_txn + sebi + stamp + gst)
+    dp = DP_CHARGE_INR if prod == "CNC" and q > 0 else 0.0  # delivery sell debits the demat
+    total = round_paise(brokerage + stt + exchange_txn + sebi + stamp + gst + dp)
     breakeven = round_paise(buy_price + (total / q)) if q > 0 else round_paise(buy_price)
     return {
         "product": prod,
@@ -313,17 +330,18 @@ def indian_charges(buy_price, sell_price, qty, product="MIS"):
         "sebi": sebi,
         "stamp": stamp,
         "gst": gst,
+        "dp": dp,
         "total": total,
         "breakeven": breakeven,
         "points_to_breakeven": round_paise(total / q) if q > 0 else 0.0,
     }
 
 
-def sl_limit_price(stop_trigger):
+def sl_limit_price(stop_trigger, tick=None):
     """Protective SL limit price slightly under trigger (0.1% or 2 ticks buffer) rounded to NSE tick."""
-    t = tick_for(stop_trigger)
+    t = tick or tick_for(stop_trigger)
     buf = max(2 * t, float(stop_trigger) * 0.001)
-    lim = floor_tick(max(t, float(stop_trigger) - buf))
+    lim = floor_tick(max(t, float(stop_trigger) - buf), t)
     return lim if lim < stop_trigger else round(stop_trigger - t, 2)
 
 
@@ -359,13 +377,14 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     if not 0 <= buf_pct < 100:
         raise SizeError("cash_buffer_pct must be between 0 and 100")
 
+    tick = tick_for(entry_plan)
     if limit is not None:
-        ref, ref_from = round_tick(limit), "limit"
+        ref, ref_from = round_tick(limit, tick), "limit"
     elif price is not None and round_paise(price) > round_paise(entry_plan):
         ref, ref_from = round_paise(price), "price"
     else:
-        ref, ref_from = round_tick(entry_plan), "plan"
-    stop, target = floor_tick(stop), round_tick(target)
+        ref, ref_from = round_tick(entry_plan, tick), "plan"
+    stop, target = floor_tick(stop, tick), round_tick(target, tick)
     if stop >= ref:
         raise SizeError("the stop %s is not below the entry %s; a long trade needs its stop underneath"
                         % (_price(stop), _price(ref)))
@@ -436,7 +455,7 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     return {
         "exchange": "NSE", "product": product,
         "symbol": sym, "side": "BUY", "setup": plan.get("setup", ""), "date": plan.get("date"),
-        "entry_time": plan.get("entry_time", ""), "entry_plan": round_tick(entry_plan),
+        "entry_time": plan.get("entry_time", ""), "entry_plan": round_tick(entry_plan, tick), "tick_size": tick,
         "entry": ref, "entry_from": ref_from, "stop": stop, "target": target,
         "risk_per_share": risk, "reward_risk": round(reward_p / float(risk_p), 2),
         "net_reward_risk": net_rr, "net_max_loss": net_max_loss, "net_target_profit": net_target_profit,
@@ -484,7 +503,7 @@ def kite_order(s):
         "order_type": "SL",
         "validity": "DAY",
         "trigger_price": s["stop"],
-        "price": sl_limit_price(s["stop"]),
+        "price": sl_limit_price(s["stop"], s.get("tick_size")),
     }
     o["take_profit"] = {
         "variety": "regular",
@@ -540,9 +559,10 @@ def plan_report(s, order, notes=()):
     lines.append("Gross max loss at stop: %d x %s = %s. Net max loss incl. charges: %s."
                  % (s["qty"], money(s["risk_per_share"]), money(s["max_loss"]), money(s["net_max_loss"])))
     lines.append("Exact Indian %s round-trip charges (at target): %s "
-                 "(brokerage %s, STT %s, NSE txn %s, SEBI %s, stamp %s, GST %s)."
+                 "(brokerage %s, STT %s, NSE txn %s, SEBI %s, stamp %s, GST %s%s)."
                  % (s["product"], money(ch["total"]), money(ch["brokerage"]), money(ch["stt"]),
-                    money(ch["exchange_txn"]), money(ch["sebi"]), money(ch["stamp"]), money(ch["gst"])))
+                    money(ch["exchange_txn"]), money(ch["sebi"]), money(ch["stamp"]), money(ch["gst"]),
+                    (", DP %s" % money(ch["dp"])) if ch.get("dp") else ""))
     lines.append("Breakeven price: %s (+%s/share). Net R:R after charges: %.2f (at stop charges %s)."
                  % (money(s["breakeven"]), money(s["charges_flat"]["points_to_breakeven"]),
                     s["net_reward_risk"], money(cs["total"])))

@@ -48,22 +48,28 @@ class NseSizingAndCharges(unittest.TestCase):
         # buy_val = 64275, sell_val = 64650, turnover = 128925
         # brokerage = min(20, 19.2825) + min(20, 19.395) = 38.68
         # stt = 0.025% * 64650 = 16.16
-        # exchange_txn = 0.00297% * 128925 = 3.83
+        # exchange_txn = 0.00307% * 128925 = 3.96
         # sebi = 0.0001% * 128925 = 0.13
         # stamp = 0.003% * 64275 = 1.93
-        # gst = 18% * (38.68 + 3.83 + 0.13) = 7.68
+        # gst = 18% * (38.68 + 3.96 + 0.13) = 7.70
         self.assertEqual(ch["brokerage"], 38.68)
         self.assertEqual(ch["stt"], 16.16)
-        self.assertEqual(ch["exchange_txn"], 3.83)
+        self.assertEqual(ch["exchange_txn"], 3.96)
         self.assertEqual(ch["sebi"], 0.13)
         self.assertEqual(ch["stamp"], 1.93)
-        self.assertEqual(ch["gst"], 7.68)
-        self.assertEqual(ch["total"], 68.41)
+        self.assertEqual(ch["gst"], 7.70)
+        self.assertEqual(ch["dp"], 0.0)
+        self.assertEqual(ch["total"], 68.56)
+        # BSE transaction fee is 0.00375%: 128925 x 0.0000375 = 4.83
+        self.assertEqual(size.indian_charges(1285.50, 1293.00, 50, "MIS", "BSE")["exchange_txn"], 4.83)
         self.assertGreater(ch["breakeven"], 1285.50)
 
         cnc = size.indian_charges(1285.50, 1293.00, 50, "CNC")
         self.assertEqual(cnc["brokerage"], 0.0)
         self.assertEqual(cnc["stt"], 128.93)  # 0.1% both sides
+        self.assertEqual(cnc["dp"], 15.34)  # Zerodha DP charge on the delivery sell
+        self.assertEqual(cnc["total"], round(sum(cnc[k] for k in ("stt", "exchange_txn", "sebi", "stamp", "gst",
+                                                                   "dp")), 2))
 
     def test_reliance_sizes_in_inr_with_net_rr_and_kite_legs(self):
         # ₹1,00,000 budget, ₹1,000 max loss -> risk ₹7.50/sh -> max loss allows 133 shares,
@@ -148,11 +154,15 @@ class NseSizingAndCharges(unittest.TestCase):
         self.assertEqual(s_cash["bound_by"], "cash")
         self.assertEqual(s_cash["qty"], int((25000.0 - 10000.0) // 1285.5))
 
-        # LIMIT order rounds to valid NSE tick and emits LIMIT order_type
-        s_lim = size.size_trade(plan(), cfg(max_loss_per_trade_inr=300), limit=1285.03, today=TODAY)
+        # LIMIT order rounds to the ₹0.10 NSE tick of the ₹1,000-5,000 band and emits LIMIT order_type
+        s_lim = size.size_trade(plan(), cfg(max_loss_per_trade_inr=300), limit=1285.07, today=TODAY)
         o_lim = size.kite_order(s_lim)
         self.assertEqual(o_lim["order_type"], "LIMIT")
-        self.assertEqual(o_lim["price"], 1285.05)
+        self.assertEqual(o_lim["price"], 1285.1)
+        self.assertEqual(s_lim["tick_size"], 0.1)
+        sl_price = o_lim["stop_loss"]["price"]
+        self.assertAlmostEqual(round(sl_price * 10) / 10.0, sl_price, places=6)
+        self.assertLess(sl_price, o_lim["stop_loss"]["trigger_price"])
 
         # Higher fresh price widens risk/share and shrinks size
         s_hi = size.size_trade(plan(), cfg(max_loss_per_trade_inr=300), price=1288.0, today=TODAY)

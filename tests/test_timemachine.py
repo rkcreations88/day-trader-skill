@@ -98,8 +98,30 @@ class NseTimeMachine(unittest.TestCase):
         self.assertIn("IST", txt)
         self.assertIn("seed 19", txt)
 
+    def test_yahoo_null_closing_bars_are_filled_not_dropped(self):
+        # live .NS data nulls the 15:15-15:25 bars on most days; those sessions must still count
+        doc = json.loads(make_short_nse_chart(n_sessions=25))
+        res = doc["chart"]["result"][0]
+        q = res["indicators"]["quote"][0]
+        for i, ts in enumerate(res["timestamp"]):
+            local = tm.to_ist(tm.EPOCH + datetime.timedelta(seconds=ts))
+            if local.strftime("%H:%M") in ("15:15", "15:20", "15:25"):
+                for col in ("open", "high", "low", "close"):
+                    q[col][i] = None
+        out = tm.time_machine(json.dumps(doc), tm.normalize_plan(PLAN), NOW_UTC, replays=200, seed=19,
+                              until="15:15")
+        self.assertEqual(out["mc"]["pool_sessions"], 25)
+        self.assertEqual(out["data"]["short_sessions_left_out"], [])
+        self.assertEqual(len(out["data"]["sessions_with_filled_bars"]), 25)
+        self.assertEqual(out["data"]["sessions_with_filled_bars"][0]["bars_filled"], 3)
+        self.assertIn("Filled 75 missing Yahoo bar(s) in 25 session(s)", "\n".join(tm.report(out)))
+
     def test_nse_tick_rounding_and_yahoo_url(self):
         self.assertEqual(tm.tick_away(1278.02, True), 1278.0)
+        self.assertEqual(tm.tick_away(1278.17, True), 1278.1)  # ₹0.10 tick for ₹1,000-5,000
+        self.assertEqual(tm.tick_away(1278.17, False), 1278.2)
+        self.assertEqual(tm.tick_near(612.33), 612.35)  # ₹0.05 for ₹250-1,000
+        self.assertEqual(tm.tick_near(6120.4), 6120.5)  # ₹0.50 for ₹5,000-10,000
         self.assertEqual(tm.tick_away(120.129, True), 120.12)
         self.assertIn("M%26M.NS", tm.chart_url("M&M"))
 

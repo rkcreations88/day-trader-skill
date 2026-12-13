@@ -24,7 +24,8 @@ What blocks an order (every order):
                 without trigger_price & price
   asset         NSE F&O contracts (e.g. NIFTY26DEC25000CE, RELIANCE26DECFUT)
                 unless "allow_options": true; invalid NSE symbol
-  short         selling more than held unless "allow_short": true
+  short         selling more than held unless "allow_short": true; a CNC
+                (delivery) short is always blocked, only MIS can short
 
 What blocks an entry (on top):
   blocked       symbol on your "blocked" list
@@ -41,13 +42,13 @@ What blocks an entry (on top):
   daily loss    sum of today's entry max losses + this one over max_daily_loss_inr
   trades        max_trades_per_day entries already placed today
   window        before no_entries_before (09:30) or after no_entries_after
-                (15:00) IST, or NSE closed (weekend, NSE holiday, outside
-                09:15-15:30 IST)
+                (15:00) IST, at or after flat_by (15:15 IST), or NSE closed
+                (weekend, NSE holiday, outside 09:15-15:30 IST)
 
 Warnings include: Indian MIS/CNC charges dragging net R:R under min_reward_risk
-or net max loss over max_loss_per_trade_inr, entries near flat_by (15:15 IST /
-broker ~15:20 MIS square-off), closing VWAP window (15:00-15:30), live account
-mode, and NSE MIS non-OCO SL/target reminder.
+or net max loss over max_loss_per_trade_inr, entries within 15 minutes of
+flat_by (15:15 IST, ahead of the broker's ~15:20 MIS square-off), closing VWAP
+window (15:00-15:30), live account mode, and NSE MIS non-OCO SL/target reminder.
 
 Exit code 0 when every order passes, 1 when any order is blocked.
 """
@@ -147,6 +148,7 @@ CALENDAR_YEARS = (2026, 2027)
 OPEN = datetime.time(9, 15)
 CLOSE = datetime.time(15, 30)
 VWAP_START = datetime.time(15, 0)
+FLAT_WARN = datetime.timedelta(minutes=15)
 
 
 class RiskError(Exception):
@@ -234,6 +236,16 @@ def window_check(now_ist, c):
     if after is not None and t > after:
         return ["window: no new entries after %s IST (it is %s)" % (after.strftime("%H:%M"),
                                                                     t.strftime("%H:%M"))], warns
+    flat = hhmm(c.get("flat_by"), "flat_by")
+    if flat is not None:
+        flat_dt = datetime.datetime.combine(d, flat)
+        if t >= flat:
+            return ["window: it is %s IST, at or past your flat_by %s: an entry now would have to be closed "
+                    "at once" % (t.strftime("%H:%M"), flat.strftime("%H:%M"))], warns
+        if datetime.datetime.combine(d, t) >= flat_dt - FLAT_WARN:
+            warns.append("%s IST is within %d minutes of your flat_by %s: little time for the trade to work "
+                         "before you close it" % (t.strftime("%H:%M"), FLAT_WARN.seconds // 60,
+                                                  flat.strftime("%H:%M")))
     if t >= VWAP_START:
         warns.append("15:00-15:30 IST is NSE's closing VWAP window and near ~15:20 broker MIS auto-square-off")
     return [], warns
@@ -293,8 +305,14 @@ def _p(x):
     return "%.2f" % float(x)
 
 
-def indian_charges(buy_price, sell_price, qty, product="MIS"):
-    """Exact 2026 NSE round-trip charges in INR."""
+# Zerodha 2026 equity rate card (zerodha.com/charges): exchange txn fee by exchange, and the
+# flat DP charge (₹3.5 CDSL + ₹9.5 Zerodha + ₹2.34 GST) per scrip on a day delivery shares are sold.
+TXN_RATE = {"NSE": 0.0000307, "BSE": 0.0000375}
+DP_CHARGE_INR = 15.34
+
+
+def indian_charges(buy_price, sell_price, qty, product="MIS", exchange="NSE"):
+    """Round-trip charges in INR on Zerodha's 2026 equity rate card (incl. CNC DP charge)."""
     prod = str(product or "MIS").upper()
     q = int(round(qty))
     buy_val = _paise(buy_price * q)
@@ -308,12 +326,13 @@ def indian_charges(buy_price, sell_price, qty, product="MIS"):
         brokerage = _paise(min(20.0, 0.0003 * buy_val) + min(20.0, 0.0003 * sell_val))
         stt = _paise(0.00025 * sell_val)
         stamp = _paise(0.00003 * buy_val)
-    exchange_txn = _paise(0.0000297 * turnover)
+    exchange_txn = _paise(TXN_RATE.get(str(exchange or "NSE").upper(), TXN_RATE["NSE"]) * turnover)
     sebi = _paise(0.000001 * turnover)
     gst = _paise(0.18 * (brokerage + exchange_txn + sebi))
-    total = _paise(brokerage + stt + exchange_txn + sebi + stamp + gst)
+    dp = DP_CHARGE_INR if prod == "CNC" and q > 0 else 0.0
+    total = _paise(brokerage + stt + exchange_txn + sebi + stamp + gst + dp)
     return {"brokerage": brokerage, "stt": stt, "exchange_txn": exchange_txn, "sebi": sebi,
-            "stamp": stamp, "gst": gst, "total": total}
+            "stamp": stamp, "gst": gst, "dp": dp, "total": total}
 
 
 def account(cfg, portfolio, prices):
@@ -525,7 +544,11 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                                 _pct(c["max_position_pct"])))
         if side == "SELL" and sym and kind == "entry":
             over = (q > held + 1e-9) if q is not None else (held <= 0)
-            if over and not c.get("allow_short"):
+            if over and prod == "CNC":
+                reasons.append("short: selling more %s than held (%s shares) as CNC; Indian delivery (CNC) "
+                               "shorts are not allowed and go to NSE auction with a penalty. Only intraday "
+                               "(MIS) shorts are possible" % (sym, _num(held)))
+            elif over and not c.get("allow_short"):
                 reasons.append("short: selling more %s than held (%s shares); short selling is off. "
                                "If you bought it, record the fill first (ticket.py fill)" % (sym, _num(held)))
 
@@ -562,7 +585,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     shares = q if q is not None else 0
                     max_loss = round(shares * risk_ps, 2)
                     buy_s, sell_s = (ref, stop) if long else (stop, ref)
-                    ch_stop = indian_charges(buy_s, sell_s, shares, prod) if shares > 0 else {"total": 0.0}
+                    ch_stop = indian_charges(buy_s, sell_s, shares, prod, exch) if shares > 0 else {"total": 0.0}
                     net_max_loss = round(max_loss + ch_stop["total"], 2)
                     cap = _f(c.get("max_loss_per_trade_inr"))
                     if cap and max_loss > cap + PAISA_EPS:
@@ -579,7 +602,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                         else:
                             rr = round(int(round(abs(target - ref) * 100)) / float(risk_p), 2)
                             buy_t, sell_t = (ref, target) if long else (target, ref)
-                            ch_tgt = indian_charges(buy_t, sell_t, shares, prod) if shares > 0 else {"total": 0.0}
+                            ch_tgt = indian_charges(buy_t, sell_t, shares, prod, exch) if shares > 0 else {"total": 0.0}
                             gross_gain = round(shares * abs(target - ref), 2)
                             net_gain = round(gross_gain - ch_tgt["total"], 2)
                             net_rr = round(net_gain / net_max_loss, 2) if net_max_loss > 0 else 0.0

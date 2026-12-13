@@ -44,16 +44,17 @@ python3 "${CLAUDE_SKILL_DIR}/size.py" --weights RELIANCE=30,HDFCBANK=30,TCS=40 -
 | `trader/portfolio.json` | optional cash balance cap |
 | `trader/orders.json` | proposed Zerodha Kite / NSE entry order + separate SL/Target legs + itemized charges |
 
-## Exact Indian Charges (2026 NSE rates)
+## Exact Indian Charges (Zerodha 2026 rate card)
 
 | charge | MIS (Intraday Equity) | CNC (Delivery Equity) |
 | --- | --- | --- |
 | Brokerage | `min(₹20, 0.03%)` per executed leg | ₹0 (Zerodha standard) |
 | STT | `0.025%` on sell turnover | `0.1%` on both buy & sell |
-| NSE Transaction | `0.00297%` on total turnover | `0.00297%` on total turnover |
+| NSE Transaction | `0.00307%` on total turnover | `0.00307%` on total turnover |
 | SEBI Fee | `₹10 / crore` (`0.0001%`) | `₹10 / crore` (`0.0001%`) |
 | Stamp Duty | `0.003%` on buy turnover | `0.015%` on buy turnover |
 | GST | `18%` on (brokerage + NSE txn + SEBI) | `18%` on (brokerage + NSE txn + SEBI) |
+| DP charge | none | `₹15.34` per scrip on the sell day (Zerodha, incl. GST) |
 
 Every sized trade displays: itemized charges, **breakeven price**, **net max
 loss at stop (gross loss + charges)**, and **net R:R after charges**.

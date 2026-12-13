@@ -64,6 +64,9 @@ python3 "${CLAUDE_SKILL_DIR}/facts.py" INFY --json
 2. Check any linked NSE Board Meeting or Financial Result PDF for context.
 3. Summarize in plain words: latest Indian FY quarter (revenue & PAT in ₹ Cr,
    YoY growth), margin trend, unusual items, and upcoming results window.
+   If the output has a `STALE:` line (Yahoo's newest quarter ended over 150
+   days ago, so newer results are already filed under SEBI LODR), say so first
+   and point to the NSE financial results instead of presenting it as latest.
 
 ## What it never does
 

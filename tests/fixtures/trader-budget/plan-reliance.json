@@ -23,7 +23,7 @@
   "target_label": "1R (one times the risk)",
   "risk_per_share": 7.5,
   "reward_risk": 1.0,
-  "tick_size": 0.05,
+  "tick_size": 0.1,
   "est_statutory_per_share": 0.45,
   "flat_by": "15:15"
 }

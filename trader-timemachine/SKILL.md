@@ -52,8 +52,11 @@ bars), `--offline FILE` (saved Yahoo `.NS` chart JSON), `--now "2026-12-11 10:00
 ## How it works
 
 1. **The pool.** Keeps only FULL NSE sessions before the plan's date: all 75
-   five-minute bars, 09:15 to 15:30 IST. Special sessions (such as Diwali
-   Muhurat Trading), gaps and today are left out.
+   five-minute bars, 09:15 to 15:30 IST. Yahoo's `.NS` data often has null
+   bars (most days at 15:20, often 15:15/15:25): a session with its first bar
+   and at most 6 missing bars is kept, each gap filled with a flat bar at the
+   previous close (reported). Special sessions (such as Diwali Muhurat
+   Trading), bigger gaps and today are left out.
 2. **One replay.** Starts at entry. For each remaining 5-minute bar, picks a
    past bar from the same time of day (+-2 bars) at random and scales it to
    current price. Checks stop before target on every bar (conservative call).

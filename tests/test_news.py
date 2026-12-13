@@ -152,5 +152,36 @@ class CheckCli(unittest.TestCase):
         self.assertGreaterEqual(len(json.loads(out_all)["items"]), 2)
 
 
+
+class NseFetching(unittest.TestCase):
+    def test_nse_gets_browser_headers_and_timeouts_become_news_errors(self):
+        import unittest.mock as mock
+        seen = []
+
+        def fake_urlopen(req, timeout=None):
+            seen.append(req)
+            raise TimeoutError("The read operation timed out")
+
+        with mock.patch.object(news.urllib.request, "urlopen", fake_urlopen):
+            f = news.Fetcher(pause=0)
+            with self.assertRaises(news.NewsError):
+                f.get(news.NSE_ANN_RSS, "x")
+            with self.assertRaises(news.NewsError):
+                f.get(news.YAHOO % "RELIANCE.NS", "y")
+        self.assertIn("Chrome/", seen[0].get_header("User-agent"))
+        self.assertIn("day-trader-skill", seen[1].get_header("User-agent"))
+
+
+
+class CompanyMatching(unittest.TestCase):
+    def test_similar_bank_names_do_not_cross_match(self):
+        watch = {"SBIN": "State Bank of India", "BANDHANBNK": "Bandhan Bank Limited",
+                 "RELIANCE": "Reliance Industries Limited"}
+        self.assertEqual(news._match_nse_symbol("Bank of India", "", "", watch), [])
+        self.assertEqual(news._match_nse_symbol("Indian Bank", "", "", watch), [])
+        self.assertEqual(news._match_nse_symbol("State Bank of India", "", "", watch), ["SBIN"])
+        self.assertEqual(news._match_nse_symbol("Reliance Industries Ltd.", "", "", watch), ["RELIANCE"])
+
+
 if __name__ == "__main__":
     unittest.main()

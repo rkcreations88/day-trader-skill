@@ -28,14 +28,27 @@ def c(entry_px, stop, target="2R", oh=1284.0, ol=1272.0, atr=None, n=None):
 
 
 class NseTicksAndMath(unittest.TestCase):
-    def test_nse_tick_rounding_above_and_below_250(self):
-        # Above ₹250 -> ₹0.05 tick; stop rounds DOWN away from entry
+    def test_nse_tick_rounding_by_price_band(self):
+        # ₹1,000-5,000 -> ₹0.10 tick (NSE bands since Apr 2025); stop rounds DOWN away from entry
         p = c(1285.50, "or-mid", "1R", 1284.03, 1272.00)
-        # midpoint = 1278.015 -> floor to ₹0.05 tick = 1278.00
+        # midpoint = 1278.015 -> floor to ₹0.10 tick = 1278.00
         self.assertEqual(p["stop"], Decimal("1278.00"))
         self.assertEqual(p["risk"], Decimal("7.50"))
         self.assertEqual(p["target"], Decimal("1293.00"))
-        self.assertEqual(p["tick_size"], Decimal("0.05"))
+        self.assertEqual(p["tick_size"], Decimal("0.10"))
+
+        # entry just over ₹1,000: stop below ₹1,000 still uses the entry's ₹0.10 grid
+        p3 = c(1001.00, "pct:0.3", "2R", None, None)
+        self.assertEqual(p3["tick_size"], Decimal("0.10"))
+        self.assertEqual(p3["stop"], Decimal("997.90"))
+        self.assertEqual(p3["target"], Decimal("1007.20"))
+
+        # ₹250-1,000 -> ₹0.05, ₹5,000-10,000 -> ₹0.50
+        self.assertEqual(c(612.33, "pct:1", "2R", None, None)["tick_size"], Decimal("0.05"))
+        p4 = c(6120.40, "pct:1", "2R", None, None)
+        self.assertEqual(p4["tick_size"], Decimal("0.50"))
+        self.assertEqual(p4["entry"], Decimal("6120.50"))
+        self.assertEqual(p4["stop"] % Decimal("0.50"), 0)
 
         # Below ₹250 -> ₹0.01 tick
         p2 = c(120.18, "price:118.019", "1R", None, None)

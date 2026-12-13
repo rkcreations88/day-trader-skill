@@ -6,9 +6,10 @@ Reads official public NSE & SEBI disclosure archives from
 nsearchives.nseindia.com:
   - NSE Daily Bulk Deals (> 0.5% of listed shares):
     https://nsearchives.nseindia.com/content/equities/bulk.csv
-  - NSE Daily Block Deals (institutional block window >= ₹10 Cr):
+  - NSE Daily Block Deals (institutional block window, min order ₹25 Cr since Dec 2025):
     https://nsearchives.nseindia.com/content/equities/block.csv
-  - SEBI PIT Insider Trading Disclosures RSS (promoters/directors/KMP, 2 trading days):
+  - SEBI PIT Insider Trading Disclosures RSS (promoters/directors/KMP; insider -> company
+    within 2 trading days, company -> exchange within 2 more, so up to ~4 after the trade):
     https://nsearchives.nseindia.com/content/RSS/Insider_Trading.xml
   - SEBI SAST Regulation 29 Substantial Acquisition RSS (>= 5% or +-2% change):
     https://nsearchives.nseindia.com/content/RSS/Sast_Regulation29.xml
@@ -38,6 +39,7 @@ import argparse
 import csv
 import datetime as _dt
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -52,14 +54,17 @@ BLOCK_URL = "https://nsearchives.nseindia.com/content/equities/block.csv"
 PIT_RSS_URL = "https://nsearchives.nseindia.com/content/RSS/Insider_Trading.xml"
 SAST_RSS_URL = "https://nsearchives.nseindia.com/content/RSS/Sast_Regulation29.xml"
 PART_OI_URL = "https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_%s.csv"
-UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0-nse; +https://github.com/rkcreations88/day-trader-skill)"
+# nsearchives.nseindia.com drops requests whose User-Agent is not a desktop browser.
+NSE_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/csv,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 CRORE = 1e7
 IST_OFFSET = _dt.timedelta(hours=5, minutes=30)
 
-CORP_SUFFIX = re.compile(
-    r"\b(?:limited|ltd|private|pvt|india|indian|corporation|corp|enterprises?|industries|holdings?|company|co)\b\.?",
-    re.I,
-)
+LEGAL_WORDS = {"limited", "ltd", "pvt", "private", "the"}
 
 
 class InsiderError(Exception):
@@ -78,8 +83,13 @@ def normalize_symbol(sym):
 
 
 def _norm_company(text):
-    s = CORP_SUFFIX.sub(" ", (text or "").lower())
-    return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
+    """Exact-match key for a company name: drop only legal-form words (Limited, Ltd, Pvt, The).
+
+    Words like India, Indian, Bank or Industries are kept: "Bank of India", "State Bank of India"
+    and "Indian Bank" are different companies.
+    """
+    s = (text or "").lower().replace("&", " and ")
+    return " ".join(w for w in re.sub(r"[^a-z0-9]+", " ", s).split() if w not in LEGAL_WORDS)
 
 
 def ist_today():
@@ -112,7 +122,7 @@ def _to_int(val):
 
 
 def download(url, timeout=30):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+    req = urllib.request.Request(url, headers=NSE_HEADERS)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return resp.read()
@@ -120,6 +130,8 @@ def download(url, timeout=30):
         raise InsiderError("HTTP %s for %s" % (exc.code, url))
     except urllib.error.URLError as exc:
         raise InsiderError("could not reach %s: %s" % (url, exc.reason))
+    except (http.client.HTTPException, OSError) as exc:
+        raise InsiderError("could not read %s: %s" % (url, exc or type(exc).__name__))
 
 
 def read_source(url, offline, fname):
@@ -286,11 +298,6 @@ def parse_disclosure_rss(data, kind, name_to_sym=None):
         pub = _text(it, "pubDate")
         cn = _norm_company(company)
         sym = name_to_sym.get(cn)
-        if not sym and cn and len(cn) >= 5:
-            for k, v in name_to_sym.items():
-                if len(k) >= 5 and (k in cn or cn in k):
-                    sym = v
-                    break
         acquirer = ""
         m = re.search(r"ACQUIRER[^:]*:\s*(.+)$", desc, re.I)
         if m:
@@ -336,7 +343,9 @@ def filter_filings(rows, symbols=None, company=None):
     out = []
     for r in rows:
         if want_syms:
-            sym_ok = (r.get("symbol") in want_syms) or any(s in r["company"].upper() for s in want_syms)
+            sym_ok = r.get("symbol") in want_syms or (
+                not r.get("symbol") and any(re.search(r"(?<![A-Z0-9&])%s(?![A-Z0-9&])" % re.escape(s),
+                                                      r["company"].upper()) for s in want_syms))
             if not sym_ok:
                 continue
         if want_co and want_co not in r["company"].lower() and want_co not in (r.get("acquirer") or "").lower():
@@ -488,7 +497,8 @@ def render_filings(rows, watch):
         out.append("%s[%s] %-12s %-28s %s%s" % (mark, r["kind"].upper(), sym, r["company"][:28],
                                                 r["pub_date"], extra))
         out.append("    %s" % r["link"])
-    out.append("Public SEBI disclosures (filed after the trade, up to 2 trading days under PIT), not inside info.")
+    out.append("Public SEBI disclosures (filed after the trade: under PIT the insider has 2 trading days to tell "
+               "the company and the company 2 more to tell NSE), not inside info.")
     return "\n".join(out) + "\n"
 
 

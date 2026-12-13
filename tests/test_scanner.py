@@ -69,6 +69,8 @@ class NseUniverseAndPulse(unittest.TestCase):
         code, text, err = run(["pulse", "--offline", os.path.join(SDIR, "pulse.json"), "--now", "2026-12-11 09:05"])
         self.assertEqual(code, 0, err)
         self.assertIn("Nifty 50", text)
+        # 1-day move vs the last close (24,610), not chartPreviousClose from before the 5d range (24,400)
+        self.assertIn("(+0.98% vs prev close)", text)
         self.assertIn("Bank Nifty", text)
         self.assertIn("India VIX", text)
         self.assertIn("normal", text)
@@ -232,6 +234,24 @@ class NseOrbAndDaily(unittest.TestCase):
         self.assertEqual(bars[-1][0], D(2026, 12, 9))
         bars_after = scan.daily_closes(data["RELIANCE"], scan.parse_now("2026-12-10 15:30"))
         self.assertEqual(bars_after[-1][0], D(2026, 12, 10))
+
+
+
+class NseHeaders(unittest.TestCase):
+    def test_nse_archive_gets_browser_user_agent_yahoo_keeps_ours(self):
+        import unittest.mock as mock
+        seen = []
+
+        def fake_urlopen(req, timeout=None):
+            seen.append(req)
+            raise urllib.error.URLError("offline")
+
+        with mock.patch.object(scan.urllib.request, "urlopen", fake_urlopen):
+            for url in (scan.NSE_UNIVERSE_URLS["nifty50"][1], "https://query2.finance.yahoo.com/x"):
+                with self.assertRaises(urllib.error.URLError):
+                    scan.http_get(url)
+        self.assertIn("Chrome/", seen[0].get_header("User-agent"))
+        self.assertIn("day-trader-skill", seen[1].get_header("User-agent"))
 
 
 if __name__ == "__main__":

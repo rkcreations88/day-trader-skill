@@ -17,8 +17,9 @@ session in the data.
 How the replays work:
   1. Fetch 60 days of 5-minute NSE bars (Yahoo v8 chart on <SYMBOL>.NS,
      range=60d interval=5m; one request). Keep only FULL NSE sessions before
-     the plan's date: 75 bars, 9:15 to 15:30 IST. Incomplete days, gaps and
-     today are left out.
+     the plan's date: 75 bars, 9:15 to 15:30 IST. Up to 6 null Yahoo bars a
+     day are filled flat at the previous close; bigger gaps, special sessions
+     and today are left out.
   2. The pool: for every bar slot 1..74 of the day, each past session's bar as
      ratios to the previous bar's close: (open, high, low, close) / prev close.
   3. One replay starts at the entry price and walks the rest of the session.
@@ -70,6 +71,7 @@ SESSION_BARS = 75    # 9:15 to 15:30 IST in 5-minute bars
 OPEN_MIN = 9 * 60 + 15
 CLOSE_MIN = 15 * 60 + 30
 MIN_SESSIONS = 20
+MAX_FILLED_BARS = 6
 SAMPLE_PATHS = 160
 BAND_PATHS = 2000
 BAND_Q = (0.05, 0.25, 0.5, 0.75, 0.95)
@@ -285,18 +287,35 @@ def split_sessions(bars):
     return days
 
 
-def full_sessions(days, before):
-    """Full NSE sessions (all 75 bars) strictly before the plan's date, oldest first."""
-    full, short = [], []
+def _flat_bar(prev, slot):
+    pc = prev["c"]
+    return {"date": prev["date"], "slot": slot, "start": clock24(OPEN_MIN + 5 * slot),
+            "o": pc, "h": pc, "l": pc, "c": pc, "v": 0, "filled": True}
+
+
+def full_sessions(days, before, max_fill=MAX_FILLED_BARS):
+    """Full NSE sessions (75 bars) strictly before the plan's date, oldest first.
+
+    Yahoo's .NS 5-minute data routinely has null bars (most days at 15:20, often
+    15:15/15:25). A session with its first bar and at most max_fill missing bars
+    is kept, each gap filled with a flat bar at the previous close.
+    """
+    full, short, filled = [], [], []
     for d in sorted(days):
         if d >= before:
             continue
         s = days[d]
-        if len(s) == SESSION_BARS:
-            full.append((d, [s[i] for i in range(SESSION_BARS)]))
-        else:
+        missing = [i for i in range(SESSION_BARS) if i not in s]
+        if missing and (0 in missing or len(missing) > max_fill):
             short.append({"date": d, "bars": len(s)})
-    return full, short
+            continue
+        rows = []
+        for i in range(SESSION_BARS):
+            rows.append(s[i] if i in s else _flat_bar(rows[-1], i))
+        if missing:
+            filled.append({"date": d, "bars_filled": len(missing)})
+        full.append((d, rows))
+    return full, short, filled
 
 
 # ---------------------------------------------------------------- the simulation
@@ -393,15 +412,28 @@ def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=
 
 # ---------------------------------------------------------------- stop rules and history replay
 
-def tick_away(x, long):
-    """Round a stop to valid NSE tick (₹0.01 < ₹250, ₹0.05 >= ₹250), away from entry."""
-    step = 0.01 if x < 250.0 else 0.05
+# NSE tick bands since 15 Apr 2025 (F&O stocks, cash and F&O segments): (upper bound, tick).
+TICK_BANDS = ((1000.0, 0.05), (5000.0, 0.10), (10000.0, 0.50), (20000.0, 1.00), (None, 5.00))
+
+
+def tick_for(price):
+    """NSE tick size: ₹0.01 under ₹250, then ₹0.05 / 0.10 / 0.50 / 1 / 5 by price band."""
+    if price < 250.0:
+        return 0.01
+    for upto, tick in TICK_BANDS:
+        if upto is None or price <= upto:
+            return tick
+
+
+def tick_away(x, long, step=None):
+    """Round a stop to a valid NSE tick, away from entry."""
+    step = step or tick_for(x)
     q = round(x / step, 6)
     return round((math.floor(q) if long else math.ceil(q)) * step, 2)
 
 
-def tick_near(x):
-    step = 0.01 if x < 250.0 else 0.05
+def tick_near(x, step=None):
+    step = step or tick_for(x)
     return round(round(x / step) * step, 2)
 
 
@@ -412,12 +444,13 @@ def opening_range(D, n):
 
 def rule_stop(rule, oh, ol, entry, long):
     r = rule["stop_rule"]
+    step = tick_for(entry)
     if r == "or_mid":
-        return tick_away((oh + ol) / 2, long)
+        return tick_away((oh + ol) / 2, long, step)
     if r in ("or_low", "or_high"):
-        return tick_away(ol if long else oh, long)
+        return tick_away(ol if long else oh, long, step)
     frac = rule["stop_pct"] / 100.0
-    return tick_away(entry * (1 - frac) if long else entry * (1 + frac), long)
+    return tick_away(entry * (1 - frac) if long else entry * (1 + frac), long, step)
 
 
 def history_replay(sessions, rule, last, side="buy"):
@@ -435,7 +468,8 @@ def history_replay(sessions, rule, last, side="buy"):
         risk = (e - s) if long else (s - e)
         if risk <= 0:
             continue
-        t = tick_near(e + rule["target_r"] * risk) if long else tick_near(e - rule["target_r"] * risk)
+        step = tick_for(e)
+        t = tick_near(e + rule["target_r"] * risk, step) if long else tick_near(e - rule["target_r"] * risk, step)
         oc = None
         for b in D[kk + 1:last + 1]:
             if (b["l"] <= s) if long else (b["h"] >= s):
@@ -572,9 +606,10 @@ def resolve_rule(plan, entry_day):
         rule["stop_rule"] = "pct"
         if all(i in entry_day for i in range(n)):
             oh, ol = opening_range(entry_day, n)
-            if abs(tick_away((oh + ol) / 2, long) - plan["stop"]) < 0.055:
+            step = tick_for(plan["entry"])
+            if abs(tick_away((oh + ol) / 2, long, step) - plan["stop"]) < step + 0.005:
                 rule["stop_rule"] = "or_mid"
-            elif abs(tick_away(ol if long else oh, long) - plan["stop"]) < 0.055:
+            elif abs(tick_away(ol if long else oh, long, step) - plan["stop"]) < step + 0.005:
                 rule["stop_rule"] = far
     elif rule["stop_rule"] in ("or_low", "or_high") and rule["stop_rule"] != far:
         rule["stop_rule"] = "pct"
@@ -673,7 +708,7 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
     if not eb["l"] - 0.05 <= plan["entry"] <= eb["h"] + 0.05:
         warn.append("the plan's entry \u20b9%.2f is outside that bar's range \u20b9%.2f to \u20b9%.2f"
                     % (plan["entry"], eb["l"], eb["h"]))
-    sessions, short = full_sessions(days, plan["date"])
+    sessions, short, filled = full_sessions(days, plan["date"])
     if len(sessions) < MIN_SESSIONS:
         raise TMError("only %d full NSE session(s) of %s before %s in the data; the time machine needs at least %d"
                       % (len(sessions), sym, plan["date"], MIN_SESSIONS))
@@ -699,7 +734,8 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
         "source": source,
         "data": {"symbol": sym, "interval": "5m", "range": "60d",
                  "last_bar": "%s %s IST" % (last_bar["date"], last_bar["start"]),
-                 "dropped": dropped, "short_sessions_left_out": short},
+                 "dropped": dropped, "short_sessions_left_out": short,
+                 "sessions_with_filled_bars": filled},
         "plan": plan_out,
         "mc": mc,
         "history": history,
@@ -766,6 +802,10 @@ def report(doc):
         lines.append("Left out %d short session(s) (special sessions or gaps): %s."
                      % (len(doc["data"]["short_sessions_left_out"]),
                         ", ".join(x["date"] for x in doc["data"]["short_sessions_left_out"])))
+    filled = doc["data"].get("sessions_with_filled_bars") or []
+    if filled:
+        lines.append("Filled %d missing Yahoo bar(s) in %d session(s) with flat bars at the previous close."
+                     % (sum(x["bars_filled"] for x in filled), len(filled)))
     lines.append(doc["note"] + " Repeat this run with --seed %d." % m["seed"])
     return lines
 

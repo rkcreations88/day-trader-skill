@@ -56,7 +56,7 @@ into a warning for an exit, never a BLOCK.
 | --- | --- |
 | format | non-NSE exchange, missing `tradingsymbol`, fractional/invalid `quantity`, invalid `product` (`MIS`/`CNC`), `order_type` (`MARKET`/`LIMIT`/`SL`/`SL-M`), `validity` (`DAY`/`IOC`), missing `price`/`trigger_price` |
 | asset | NSE F&O derivative symbols (`NIFTY26DEC25000CE`, `RELIANCE26DECFUT`) while `allow_options` is false; non-NSE symbols |
-| short | selling more than held (`allow_short` false) |
+| short | selling more than held (`allow_short` false); a `CNC` (delivery) short is always blocked, only `MIS` can short |
 | blocked | (entries) symbol on `blocked` list |
 | size | (entries) under `min_order_inr` or over `max_order_inr` |
 | position | (entries) exceeds `max_position_pct` of account |
@@ -66,7 +66,7 @@ into a warning for an exit, never a BLOCK.
 | reward:risk | (entries) gross R:R under `min_reward_risk` (also warns if net R:R after exact Indian charges drops below minimum) |
 | daily loss | (entries) today's entries' max loss + this order over `max_daily_loss_inr` |
 | trades / orders | (entries) exceeds `max_trades_per_day` or `max_orders_per_day` |
-| window | (entries) outside `09:30-15:00 IST` (config) or NSE closed (weekend / 2026-2027 NSE holiday) |
+| window | (entries) outside `09:30-15:00 IST` (config), at or after `flat_by` (15:15 IST; warns in the 15 minutes before), or NSE closed (weekend / 2026-2027 NSE holiday) |
 | duplicate | (entries) same symbol + side twice in batch or already placed today |
 
 ## NSE Market-Structure & SEBI 2026 Compliance Guardrails

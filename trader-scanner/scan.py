@@ -80,6 +80,13 @@ import urllib.parse
 import urllib.request
 
 UA = "Mozilla/5.0 (compatible; day-trader-skill/2.0-nse; +https://github.com/rkcreations88/day-trader-skill)"
+# nsearchives.nseindia.com drops requests whose User-Agent is not a desktop browser.
+NSE_HEADERS = {
+    "User-Agent": ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+                   "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,text/csv,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9",
+}
 YAHOO_HOSTS = ("https://query2.finance.yahoo.com", "https://query1.finance.yahoo.com")
 NSE_UNIVERSE_URLS = {
     "all": ("EQUITY_L.csv", "https://nsearchives.nseindia.com/content/equities/EQUITY_L.csv"),
@@ -246,7 +253,8 @@ def _q(ysym):
 
 
 def http_get(url, timeout=20):
-    req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
+    headers = dict(NSE_HEADERS) if "nseindia.com" in url else {"User-Agent": UA, "Accept": "*/*"}
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "replace")
 
@@ -491,9 +499,12 @@ def build_pulse(data):
         price = meta.get("regularMarketPrice")
         if price is None and closes:
             price = closes[-1]
-        prev = meta.get("chartPreviousClose") or meta.get("previousClose")
+        # chartPreviousClose is the close before the whole 5d range, not yesterday's close
+        prev = meta.get("previousClose")
         if prev is None and len(closes) >= 2:
             prev = closes[-2]
+        if prev is None:
+            prev = meta.get("chartPreviousClose")
         chg_pct = round((float(price) / float(prev) - 1.0) * 100.0, 2) if (price is not None and prev) else None
         price_r = round(float(price), 2) if price is not None else None
         prev_r = round(float(prev), 2) if prev is not None else None

@@ -58,6 +58,18 @@ ledger**:
 
 ## Zerodha Kite MCP Setup
 
+### Safety first (both options)
+
+- **Any Kite MCP is your LIVE account.** Both the hosted and the self-hosted
+  server sign in to your real Zerodha account. `"paper": true` only stops this
+  skill from calling order tools; it does not change what the MCP can do.
+- **Tool permissions:** in Claude, set every order tool the server exposes
+  (`place_order`, `modify_order`, `cancel_order`, `place_gtt_order`,
+  `modify_gtt_order`, `delete_gtt_order`) to **Needs approval**, never "Always
+  allow". In paper mode, deny any order tool call that appears.
+- For a self-hosted server you can also start it read-only with
+  `EXCLUDED_TOOLS=place_order,modify_order,cancel_order,place_gtt_order,modify_gtt_order,delete_gtt_order`.
+
 ### Option A: Zerodha Hosted Kite MCP (Free, OAuth 2FA, Read-Only + GTT only)
 
 Zerodha's hosted server at `https://mcp.kite.trade/mcp` is free and signs in
@@ -94,17 +106,21 @@ if you also want live streaming/historical candles).
 
 - **SEBI April 2026 Static IP Rule:** Zerodha requires a registered static IP
   for API order placement from April 1, 2026.
-- **Tool permissions:** Set `place_order`, `modify_order`, `cancel_order`,
-  `place_gtt_order`, `modify_gtt_order`, and `delete_gtt_order` to **Needs
-  approval** (never "Always allow").
+- **Tool permissions:** as above, every order tool on **Needs approval**.
 - **Keys never go in chat:** Store Kite API keys only in environment
   variables or local MCP server config.
 
-## Critical NSE MIS Safeguard (No Atomic Bracket Orders)
+## Critical NSE MIS Safeguard (Separate SL and Target Legs)
 
-Zerodha Kite discontinued Bracket Orders (BO) and Cover Orders (CO) for
-regular equity intraday (`MIS`), and Kite GTT OCO supports `CNC` delivery
-only. Therefore, for an NSE `MIS` trade:
+Zerodha discontinued Bracket Orders (BO), and Kite GTT OCO supports `CNC`
+delivery only. Cover Orders (CO, `variety: "co"`, NSE equity intraday only)
+are still offered: they attach a compulsory SL-M stop to the entry atomically,
+but carry no target leg and an SL-M can fill anywhere past the trigger. This
+pack's tickets use regular `MIS` orders instead, so the stop is a stop-limit
+with a known worst price and a target can sit alongside it (trader-risk does
+not check CO tickets). If you would rather have no unprotected moment between
+the fill and the stop, place the entry as a CO in Kite yourself. For an NSE
+`MIS` trade from this pack:
 
 1. Place the `BUY` entry (`MARKET` or `LIMIT`, `MIS`, `DAY`).
 2. Once filled, place the protective `SELL` `SL` stop-loss order (with

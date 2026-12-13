@@ -2,8 +2,9 @@
 name: trader-exit
 description: >-
   NSE Exit Planner. Sets your stop and target before you enter an NSE intraday
-  trade, rounded to valid NSE tick sizes (₹0.01 below ₹250, ₹0.05 at or above
-  ₹250). Reads the entry from trader-entry (or a price you give), puts the stop
+  trade, rounded to valid NSE tick sizes (NSE price bands: ₹0.01 below ₹250,
+  ₹0.05 to ₹1,000, ₹0.10 to ₹5,000, ₹0.50 to ₹10,000). Reads the entry from
+  trader-entry (or a price you give), puts the stop
   at the opening-range midpoint by default (or range low, your price, percent,
   or ATR multiple), rounds it down away from the entry, sets the target at 2R
   (or 1R or price:X), notes indicative Indian MIS statutory costs, and sets
@@ -56,12 +57,15 @@ Other flags: `--flat-by 15:15`, `--json`, `--now "2026-12-11 10:00"` (IST),
 | `pct:X` | X percent under the entry |
 | `atr:K` | K times the 14-bar ATR under the entry, on the session's bars up to the entry bar |
 
-- **NSE tick rounding.** NSE equity tick size is ₹0.01 under ₹250 and ₹0.05
-  at or above ₹250. Stops round **down** to the nearest valid tick (away from
-  entry so risk is never understated). Targets round half-up to the nearest
-  valid tick.
+- **NSE tick rounding.** Since 15 Apr 2025 NSE ticks follow price bands:
+  ₹0.01 under ₹250, ₹0.05 up to ₹1,000, ₹0.10 up to ₹5,000, ₹0.50 up to
+  ₹10,000, ₹1 up to ₹20,000 and ₹5 above (NSE reviews the bands; check the
+  instrument's tick in Kite if unsure). The band is chosen once from the entry
+  and the stop, entry and target all use it. Stops round **down** to the
+  nearest valid tick (away from entry so risk is never understated). Targets
+  round half-up to the nearest valid tick.
 - **Indian MIS costs context.** Displays the indicative statutory MIS rate
-  (~0.0352% plus up to ₹47.20 brokerage+GST round trip). `/trader-budget`
+  (~0.0355% plus up to ₹47.20 brokerage+GST round trip). `/trader-budget`
   computes exact itemized INR charges and net R:R once quantity is sized.
 - **Refused, with the reason.** A stop at or above the entry, target at or
   below it, risk under 0.05% of the entry price, un-triggered entry without

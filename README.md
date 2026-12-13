@@ -48,7 +48,7 @@ are needed for scanning, news, earnings, institutional flows, or paper trading.
 | `/trader-scanner` | NSE Chart Scanner | Scans NSE `EQ` equities (or Nifty 50/500) for daily setups and 5-minute ORBs (`09:15-15:30 IST`), plus Nifty 50 / Bank Nifty / India VIX Market Pulse. |
 | `/trader-news` | NSE News & Filings | Tracks Yahoo Finance India headlines (`.NS`), NSE Corporate Announcements & Board Meetings RSS, today's % move, and optional Market Pulse in IST. |
 | `/trader-entry` | NSE Entry Timer | Watches an NSE setup bar by bar (`09:15-15:30 IST`) and calls the exact closed-bar trigger. |
-| `/trader-exit` | NSE Exit Planner | Sets stop and target before entry, rounded to valid NSE ticks (`₹0.01` < ₹250, `₹0.05` >= ₹250), with `flat_by: 15:15 IST`. |
+| `/trader-exit` | NSE Exit Planner | Sets stop and target before entry, rounded to valid NSE ticks (price bands: `₹0.01` < ₹250, `₹0.05` to ₹1,000, `₹0.10` to ₹5,000, `₹0.50` to ₹10,000), with `flat_by: 15:15 IST`. |
 | `/trader-timemachine` | Time Machine | Replays the rest of the 75-bar NSE session 10,000 times from the stock's last 60 days plus real history before you risk a rupee. |
 | `/trader-budget` | Budget & Indian Charges | Sizes whole NSE shares to your INR budget and max loss, and computes exact 2026 MIS/CNC charges (STT, brokerage, NSE txn, SEBI, stamp, 18% GST), breakeven and net R:R. |
 | `/trader-risk` | NSE Risk Manager | Checks INR limits, gross & net R:R after charges, NSE F&O blocking, IST entry window (`09:30-15:00`), NSE holidays, and SEBI 2026 guardrails. |

@@ -44,6 +44,45 @@ class ExplicitYesAndConfig(unittest.TestCase):
         for r in ("", "sure", "ok", "yes to all", "yes TCS", "yes 50 RELIANCE", "yes?", "no", "yes, wait"):
             self.assertFalse(ticket.parse_yes(r, o, ["RELIANCE", "TCS"])[0], r)
 
+    def test_max_loss_uses_the_sl_limit_not_the_trigger(self):
+        o = sample_order()
+        sl = o["stop_loss"]
+        self.assertEqual((sl["order_type"], sl["trigger_price"]), ("SL", 1278.0))
+        self.assertLess(sl["price"], 1278.0)
+        gross, net, stop = ticket.max_loss(o)
+        self.assertEqual(stop, 1278.0)
+        self.assertEqual(gross, round(40 * (1285.5 - sl["price"]), 2))
+        self.assertGreater(gross, o["plan"]["max_loss"])
+        self.assertGreater(net, gross)
+        self.assertIn("if the SL fills at its", ticket.plain(o))
+        # an SL-M leg has no limit: the trigger is the reference
+        slm = dict(o, stop_loss=dict(sl, order_type="SL-M"))
+        self.assertEqual(ticket.max_loss(slm)[0], 300.0)
+
+    def test_flatten_sells_only_the_matching_product_and_ignores_another_symbols_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            pf_path, orders, plan_path = (os.path.join(d, f) for f in ("pf.json", "orders.json", "plan.json"))
+            cfg = {"budget": 200000, "product": "MIS"}
+            ticket.apply_fill(pf_path, cfg, "RELIANCE", "BUY", 10, 1280.0, "2026-12-01", "CNC")
+            ticket.apply_fill(pf_path, cfg, "RELIANCE", "BUY", 40, 1285.5, TODAY, "MIS")
+            with open(plan_path, "w", encoding="utf-8") as fh:
+                json.dump({"symbol": "TCS", "product": "CNC", "flat_by": "15:00"}, fh)
+            cfg_path = os.path.join(d, "config.json")
+            with open(cfg_path, "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh)
+            code, text, err = run(["flatten", "--symbol", "RELIANCE", "--orders", orders, "--portfolio", pf_path,
+                                   "--plan", plan_path, "--config", cfg_path, "--now", "2026-12-11 15:10"])
+            self.assertEqual(code, 0, err)
+            with open(orders, encoding="utf-8") as fh:
+                o = json.load(fh)["orders"][0]
+            self.assertEqual((o["product"], o["quantity"]), ("MIS", 40))
+            self.assertIn("flat by 15:15", text)  # TCS plan's flat_by is not used either
+            self.assertIn("Leaves 10 CNC shares untouched", text)
+
+            # selling the MIS fill consumes the MIS lot, not the older CNC lot
+            pf = ticket.apply_fill(pf_path, cfg, "RELIANCE", "SELL", 40, 1290.0, TODAY, "MIS")
+            self.assertEqual([(l["product"], l["shares"]) for l in pf["positions"][0]["lots"]], [("CNC", 10)])
+
     def test_desktop_config_points_to_zerodha_kite_mcp(self):
         with open(os.path.join(ROOT, "trader-broker", "claude_desktop_config.example.json"), encoding="utf-8") as fh:
             srv = json.load(fh)["mcpServers"]["kite"]

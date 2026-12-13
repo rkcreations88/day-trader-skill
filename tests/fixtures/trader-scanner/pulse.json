@@ -5,9 +5,9 @@
         "symbol": "^NSEI",
         "response": [
           {
-            "meta": {"currency": "INR", "symbol": "^NSEI", "regularMarketPrice": 24850.5, "chartPreviousClose": 24610.0},
-            "timestamp": [1796874300, 1796960700],
-            "indicators": {"quote": [{"close": [24610.0, 24850.5]}]}
+            "meta": {"currency": "INR", "symbol": "^NSEI", "regularMarketPrice": 24850.5, "chartPreviousClose": 24400.0},
+            "timestamp": [1796528700, 1796615100, 1796701500, 1796874300, 1796960700],
+            "indicators": {"quote": [{"close": [24500.0, 24550.0, 24580.0, 24610.0, 24850.5]}]}
           }
         ]
       },

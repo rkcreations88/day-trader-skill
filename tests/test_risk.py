@@ -111,6 +111,11 @@ class NseRiskChecks(unittest.TestCase):
         res_vwap = check.check([reliance_order()], cfg(), now=at("2026-12-11 15:00"))
         self.assertEqual(verdicts(res_vwap), ["PASS"])
         self.assertIn("closing VWAP", " ".join(res_vwap["warnings"]))
+        self.assertIn("within 15 minutes of your flat_by 15:15", " ".join(res_vwap["warnings"]))
+
+        # flat_by blocks entries even when no_entries_after is set later than it
+        res_flat = check.check([reliance_order()], cfg(no_entries_after="15:25"), now=at("2026-12-11 15:16"))
+        self.assertIn("at or past your flat_by 15:15", reasons(res_flat))
 
     def test_daily_loss_and_trade_count_limits(self):
         st = {"orders": [placed("TCS", max_loss=1000.0), placed("INFY", max_loss=1000.0),
@@ -218,6 +223,11 @@ class NseRiskChecks(unittest.TestCase):
         self.assertEqual(verdicts(res_short), ["PASS"], res_short["results"][0]["reasons"])
         expected_ch = check.indian_charges(1293.0, 1285.5, 40, "MIS")["total"]
         self.assertEqual(res_short["results"][0]["net_max_loss"], round(300.0 + expected_ch, 2))
+
+        # A CNC (delivery) short is blocked even with allow_short: only MIS can short in India
+        res_cnc = check.check([dict(short_ord, product="CNC")], cfg(allow_short=True), now=at(NOW))
+        self.assertEqual(verdicts(res_cnc), ["BLOCK"])
+        self.assertIn("CNC", reasons(res_cnc))
 
 
 if __name__ == "__main__":

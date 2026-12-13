@@ -10,7 +10,9 @@ side only. It never places an order.
     python3 exit.py plan --symbol TCS --entry 4120.00 --setup level --stop pct:1
     python3 exit.py show                                    # the current trader/plan.json
 
-NSE tick sizes: ₹0.01 for prices under ₹250, ₹0.05 for prices at or above ₹250.
+NSE tick sizes (price bands since 15 Apr 2025): ₹0.01 under ₹250, ₹0.05 to
+  ₹1,000, ₹0.10 to ₹5,000, ₹0.50 to ₹10,000, ₹1 to ₹20,000, ₹5 above. The band
+  is picked once from the entry, and stop, entry and target all use that tick.
   Stops round DOWN to the nearest valid NSE tick (away from the entry).
   Targets round half-up to the nearest valid NSE tick.
 
@@ -61,15 +63,23 @@ DEFAULTS = {"flat_by": "15:15", "min_reward_risk": 1.0}
 ATR_BARS = 14
 MIN_RISK_PCT = Decimal("0.05")
 PAISA = Decimal("0.01")
-NICKEL = Decimal("0.05")
 TICK_SPLIT = Decimal("250")
+# (upper bound, tick): under ₹250 -> 0.01, then each band includes its upper bound.
+TICK_BANDS = (
+    (TICK_SPLIT, PAISA),
+    (Decimal("1000"), Decimal("0.05")),
+    (Decimal("5000"), Decimal("0.10")),
+    (Decimal("10000"), Decimal("0.50")),
+    (Decimal("20000"), Decimal("1.00")),
+    (None, Decimal("5.00")),
+)
 EPOCH = datetime.datetime(1970, 1, 1)
 IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
 NOTE = ("A stop is a plan, not a guarantee: a gap, circuit limit lock or fast market can fill past it.")
 
 # Variable NSE MIS statutory round-trip rate (STT 0.025% sell + stamp 0.003% buy
-# + 2x(NSE txn 0.00297% + SEBI 0.0001%) * 1.18 GST) ~= 0.03524% of notional.
-MIS_STATUTORY_PCT = Decimal("0.0352")
+# + 2x(NSE txn 0.00307% + SEBI 0.0001%) * 1.18 GST) ~= 0.03548% of notional.
+MIS_STATUTORY_PCT = Decimal("0.0355")
 
 NSE_HOLIDAYS = {
     "2026-01-26": "Republic Day",
@@ -208,8 +218,13 @@ def D(x, what="a number"):
 
 
 def tick_for(price):
-    """NSE cash equity tick size: ₹0.01 below ₹250, ₹0.05 at or above ₹250."""
-    return PAISA if D(price) < TICK_SPLIT else NICKEL
+    """NSE tick size by price band (NSE revision of 15 Apr 2025, F&O stocks; cash and F&O segments)."""
+    p = D(price)
+    if p < TICK_SPLIT:
+        return PAISA
+    for upto, tick in TICK_BANDS[1:]:
+        if upto is None or p <= upto:
+            return tick
 
 
 def paise(x):
@@ -290,8 +305,8 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
     e_raw = D(entry)
     if e_raw <= 0:
         raise PlanError("the entry price must be above \u20b90")
-    e = round_tick(e_raw)
-    tick = tick_for(e)
+    tick = tick_for(e_raw)
+    e = round_tick(e_raw, tick)
     detail = ""
     if stop_rule in ("or_mid", "or_low"):
         if or_high is None or or_low is None:
@@ -321,7 +336,7 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
             num(a.quantize(Decimal("0.0001"))), atr_bars, " (fewer than 14 so far)" if atr_bars < ATR_BARS else "")
     else:
         raise PlanError("unknown stop rule %r" % stop_rule)
-    stop = floor_tick(raw)
+    stop = floor_tick(raw, tick)
     if stop != D(raw):
         detail = (detail + ", rounded down to NSE tick" if detail else "\u20b9%s rounded down to NSE tick" % num(raw))
     if stop >= e:
@@ -336,10 +351,10 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
                         "survive the spread, normal wiggle would stop you out. Widen it."
                         % (money(risk), money(paise(floor_risk)), money(e)))
     if target_rule == "r":
-        target = round_tick(e + target_param * risk)
+        target = round_tick(e + target_param * risk, tick)
         t_label = r_label(target_param)
     else:
-        target = round_tick(target_param)
+        target = round_tick(target_param, tick)
         t_label = None
     if target <= e:
         raise PlanError("the target %s is at or below the entry %s: a long's target goes above it"

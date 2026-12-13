@@ -20,7 +20,8 @@
       "gross_margin": null,
       "operating_margin": null,
       "net_margin": 19.0,
-      "source": "Yahoo Finance .NS fundamentals + NSE RSS"
+      "source": "Yahoo Finance .NS fundamentals + NSE RSS",
+      "stale_note": "Yahoo's figures stop at Q1 FY26 (ended 2025-06-30, 530 days ago): newer quarterly results are already filed under SEBI LODR (45 days, 60 for Q4). Read the latest NSE financial results before using these."
     },
     {
       "symbol": "ICICIBANK",
@@ -39,7 +40,8 @@
       "gross_margin": null,
       "operating_margin": null,
       "net_margin": 24.1,
-      "source": "Yahoo Finance .NS fundamentals + NSE RSS"
+      "source": "Yahoo Finance .NS fundamentals + NSE RSS",
+      "stale_note": null
     },
     {
       "symbol": "INFY",
@@ -58,7 +60,8 @@
       "gross_margin": 31.2,
       "operating_margin": 21.1,
       "net_margin": 16.6,
-      "source": "Yahoo Finance .NS fundamentals + NSE RSS"
+      "source": "Yahoo Finance .NS fundamentals + NSE RSS",
+      "stale_note": null
     },
     {
       "symbol": "RELIANCE",
@@ -77,7 +80,8 @@
       "gross_margin": 27.1,
       "operating_margin": 12.5,
       "net_margin": 7.7,
-      "source": "Yahoo Finance .NS fundamentals + NSE RSS"
+      "source": "Yahoo Finance .NS fundamentals + NSE RSS",
+      "stale_note": null
     },
     {
       "symbol": "TCS",
@@ -96,7 +100,8 @@
       "gross_margin": 39.2,
       "operating_margin": 24.0,
       "net_margin": 19.0,
-      "source": "Yahoo Finance .NS fundamentals + NSE RSS"
+      "source": "Yahoo Finance .NS fundamentals + NSE RSS",
+      "stale_note": null
     }
   ]
 }
