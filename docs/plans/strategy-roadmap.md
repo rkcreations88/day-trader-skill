@@ -215,8 +215,12 @@ Kept strictly separate from `core150` (dedicated `/tmp/trader-sim/mom10y-500` ca
 
 1. **Expand Core Universe to Full Nifty 500 (~500 stocks) as a Separate Mode (COMPLETED)**:
    - Added `--mode core150|nifty500` + `--seed-dir` in `momentum_core.py`, fetched all `497/497` (`^NSEI` + 496 Nifty 500) 10-year daily charts into `/tmp/trader-sim/mom10y-500` (`0` failures), and benchmarked both modes side-by-side (`nifty500` `Top 20 | equal | VolTgt 15%` at 15 bps achieved `OOS Sharpe 1.43`, `MaxDD 17.9%` full / `15.2%` OOS, `9/10` green years).
-2. **Wire Monthly `CNC` Rebalance Execution into `trader-budget` -> `trader-risk` -> `trader-broker`**:
-   - Add a `rebalance` helper that diffs `momentum_core.py today` against `trader/portfolio.json`, generates exact whole-share `CNC` SELL/BUY tickets (plus `LIQUIDBEES` cash parking), runs `trader-risk`, and records fills in `"paper": true` mode with explicit human approval (`yes`).
+2. **Wire Monthly `CNC` Rebalance Execution into `trader-budget` -> `trader-risk` -> `trader-broker` (COMPLETED)**:
+   - Added `momentum_core.py rebalance` (diffs `portfolio.json`, emits tick-rounded whole-share `CNC` SELL/BUY + `LIQUIDBEES` orders, runs real `trader-risk/check.py` and `trader-broker/ticket.py` 3-gate paper flow with per-order explicit `yes` and hard `"paper": true` lock) and `momentum_core.py rebalance-sim` (9.1-year whole-share `CNC` ledger simulation).
+   - **9.1-Year Whole-Share Pipeline Audit (`2017-10-09 .. 2026-12-11`, 108 rebalances, INR 10L, `0` risk blocks across 4,448 real CNC orders)**:
+     - `core150` (`Top 15 | inv-vol | VolTgt 15% | 10bps`): `INR 10.0L -> INR 52.9L`, **CAGR `+20.05%`** (`+15.05%` adj), Sharpe `1.40`, MaxDD `21.0%` (`OOS 14.4%`), `1,229 PASS / 0 BLOCK`.
+     - `nifty500` (`Top 20 | equal | VolTgt 15% | 15bps`): `INR 10.0L -> INR 66.4L`, **CAGR `+23.08%`** (`+17.08%` adj), Sharpe `1.41`, MaxDD `18.5%` (`OOS 15.2%`), `1,749 PASS / 0 BLOCK`.
+     - `nifty500` (`Top 20 | equal | uncapped | 15bps`): `INR 10.0L -> INR 86.5L`, **CAGR `+26.70%`** (`+20.70%` adj), Sharpe `1.45`, MaxDD `20.9%` (`OOS 19.1%`), `1,470 PASS / 0 BLOCK`.
 3. **Run 4-Week Live Paper Tracking (Core 80% = INR 8L, Satellite 20% = INR 2L)**:
    - Track Core `momentum_core.py` (`Top 15`, `inv-vol`, `200-DMA -> LiquidBees`, `VolTgt 15%`) monthly in paper mode alongside real NSE quotes to measure real fill slippage.
    - Keep Satellite intraday/carry sleeves (`index_momentum.py`, `stocks_in_play.py`) in paper-only mode until multi-year real-volume data confirms all Phase 3 Go-Live gates (`PROMOTE`).

@@ -1346,6 +1346,72 @@ class MomentumCoreCnc(unittest.TestCase):
         finally:
             mc._urlopen, mc._sleep = saved_open, saved_sleep
 
+    def test_cnc_rebalance_pipeline_and_whole_share_simulation(self):
+        # 1. Diff current portfolio -> SELL exit first, then BUY new leader + LIQUIDBEES parking
+        pf = {
+            "exchange": "NSE", "currency": "INR", "cash": 400000.0,
+            "positions": [{
+                "tradingsymbol": "OLDCO", "ticker": "OLDCO", "exchange": "NSE", "shares": 100,
+                "lots": [{"id": "OLDCO-1", "date": "2026-11-01", "shares": 100, "cost": 600000.0, "product": "CNC"}],
+            }],
+            "charges_paid": 0.0,
+        }
+        prices = {"OLDCO": 6000.0, "LEADER": 500.0, "STEADY": 400.0, "LIQUIDBEES": 1000.0}
+        orders, meta = mc.build_rebalance_orders(
+            pf, {"LEADER": 0.12, "STEADY": 0.12}, prices,
+            cash_buffer_pct=1.0, deadband_pct=1.5, park_liquidbees=True,
+        )
+        self.assertEqual(orders[0]["transaction_type"], "SELL")
+        self.assertEqual(orders[0]["tradingsymbol"], "OLDCO")
+        self.assertEqual(orders[0]["quantity"], 100)
+        buy_syms = [o["tradingsymbol"] for o in orders if o["transaction_type"] == "BUY"]
+        self.assertIn("LEADER", buy_syms)
+        self.assertIn("STEADY", buy_syms)
+        self.assertIn("LIQUIDBEES", buy_syms)
+
+        # 2. Full 3-gate pipeline: trader-risk PASS -> trader-broker explicit per-order 'yes' vs declined 'yes to all'
+        with tempfile.TemporaryDirectory() as ws:
+            cfg = mc.build_cnc_rebalance_config(1000000.0)
+            mc._write_json_file(os.path.join(ws, "portfolio.json"), pf)
+            replies = {"OLDCO": "yes", "LEADER": "yes", "STEADY": "yes to all", "LIQUIDBEES": "no"}
+            res = mc.execute_rebalance_pipeline(
+                ws, orders, prices, cfg, "2026-12-11 09:20",
+                execute_paper=True,
+                approve_fn=lambda o, _txt: replies.get(o["tradingsymbol"], "no"),
+                slippage_bps=0.0,
+            )
+            self.assertEqual(res["risk_block"], 0)
+            self.assertEqual(len(res["executed"]), 2)  # OLDCO sell + LEADER buy
+            # 'yes to all' MUST be declined by ticket.py's explicit single-order guard!
+            decl_syms = {d["symbol"] for d in res["declined"]}
+            self.assertIn("STEADY", decl_syms)
+            self.assertIn("LIQUIDBEES", decl_syms)
+            held_after = mc._extract_cnc_holdings(res["portfolio"])
+            self.assertNotIn("OLDCO", held_after)
+            self.assertGreater(held_after.get("LEADER", 0), 0)
+            self.assertGreater(res["portfolio"]["charges_paid"], 0.0)
+
+            # 3. Hard paper-only lock: refuses --execute-paper when paper=false
+            live_cfg = dict(cfg, paper=False)
+            mc._write_json_file(os.path.join(ws, "config.json"), live_cfg)
+            with self.assertRaises(mc.MomError):
+                mc.execute_rebalance_pipeline(ws, orders, prices, live_cfg, "2026-12-11 09:20", execute_paper=True)
+
+        # 4. Whole-share CNC rebalance simulation through real trader-risk + trader-broker
+        stocks, bench = self._make_daily_universe(420)
+        sim = mc.run_rebalance_simulation(
+            stocks, bench, capital=1000000.0, mode="core150", top_n=2, keep_rank=2,
+            rebalance_days=15, lookback_long=60, lookback_short=30, skip_days=2,
+            stock_sma=50, regime_sma=80, bear_exposure=0.0, cash_yield_pct=6.0,
+            min_adv_cr=1.0, slippage_bps=5.0,
+        )
+        pa = sim["pipeline_audit"]
+        self.assertTrue(pa["whole_share_cnc"])
+        self.assertGreater(pa["fills_executed"], 0)
+        self.assertEqual(pa["risk_block"], 0)
+        self.assertEqual(pa["orders_proposed"], pa["risk_pass"])
+        self.assertGreater(sim["charges_inr"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
